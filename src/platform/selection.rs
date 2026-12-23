@@ -207,27 +207,42 @@ impl Capture {
             }
             let selected = accessible_selection(&element);
             let kind = unsafe { element.CurrentControlType() }.ok()?;
-            if selected.is_some()
-                || kind == UIA_EditControlTypeId
-                || kind == UIA_DocumentControlTypeId
+            if kind == UIA_PaneControlTypeId
+                && selected.is_none()
+                && start.elapsed() < Duration::from_millis(200)
             {
-                return Some((element, selected));
-            }
-            if kind == UIA_PaneControlTypeId && start.elapsed() < Duration::from_millis(200) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            return self.web_document_selection(automation, element);
+            let mut selected = self.chromium_selection(automation, &element, kind, selected)?;
+            // Electron can expose the document before its selection is ready.
+            // Retry once on the same chat surface, never on a newly focused input.
+            if selected.as_deref().is_none_or(str::is_empty) && is_chat_view(&element, self.0.pid) {
+                std::thread::sleep(Duration::from_millis(50));
+                if !self.still_focused(automation, &element) {
+                    return None;
+                }
+                selected = self
+                    .chromium_selection(automation, &element, kind, accessible_selection(&element))?
+                    .or(selected);
+            }
+            return Some((element, selected));
         }
     }
 
-    // In Chromium and Electron a focused group can own no TextPattern at all.
-    // Its nearest document owns the selection. Never search sibling documents.
-    fn web_document_selection(
+    // A focused group can have a collapsed range even when its document owns
+    // a selection. Preserve that empty range if no document provides text so
+    // we don't accidentally authorize a simulated copy. Outer None aborts.
+    fn chromium_selection(
         &self,
         automation: &IUIAutomation,
-        focus: IUIAutomationElement,
-    ) -> Option<(IUIAutomationElement, Option<String>)> {
+        focus: &IUIAutomationElement,
+        kind: UIA_CONTROLTYPE_ID,
+        selected: Option<String>,
+    ) -> Option<Option<String>> {
+        if !needs_document(kind, selected.as_deref()) {
+            return Some(selected);
+        }
         unsafe {
             let walker = automation.RawViewWalker().ok()?;
             let mut current = focus.clone();
@@ -244,13 +259,13 @@ impl Capture {
                 }
                 let kind = current.CurrentControlType().ok()?;
                 if kind == UIA_DocumentControlTypeId {
-                    return Some((focus, accessible_selection(&current)));
+                    return Some(accessible_selection(&current).or(selected));
                 }
                 if kind == UIA_EditControlTypeId {
                     return None;
                 }
             }
-            Some((focus, None))
+            Some(selected)
         }
     }
 
@@ -308,6 +323,12 @@ impl Capture {
             Some(editor)
         }
     }
+}
+
+fn needs_document(kind: UIA_CONTROLTYPE_ID, selected: Option<&str>) -> bool {
+    kind != UIA_EditControlTypeId
+        && kind != UIA_DocumentControlTypeId
+        && selected.is_none_or(str::is_empty)
 }
 
 fn safe_control(element: &IUIAutomationElement) -> bool {
@@ -564,7 +585,9 @@ mod tests {
     #[ignore = "opens a local test page in an isolated Chrome profile"]
     fn live_chromium_message_selection() {
         use std::process::Command;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextW, PostMessageW, WM_CLOSE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowTextW, PostMessageW, WM_CLOSE,
+        };
         let dir = tempfile::tempdir().unwrap();
         let html = dir.path().join("message.html");
         std::fs::write(
@@ -597,7 +620,40 @@ mod tests {
             .spawn()
             .unwrap();
         let start = Instant::now();
+        let mut activated = false;
         let focus = loop {
+            // Windows may open the isolated browser in the background. Only
+            // activate the fixture window owned by the process we just started.
+            if !activated && start.elapsed() > Duration::from_millis(750) {
+                unsafe {
+                    let mut hwnd = std::ptr::null_mut();
+                    loop {
+                        hwnd = FindWindowExW(
+                            std::ptr::null_mut(),
+                            hwnd,
+                            windows_sys::w!("Chrome_WidgetWin_1"),
+                            std::ptr::null(),
+                        );
+                        if hwnd.is_null() {
+                            break;
+                        }
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(hwnd, &mut pid);
+                        if pid != child.id() {
+                            continue;
+                        }
+                        let mut title = [0; 256];
+                        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), 256);
+                        if String::from_utf16_lossy(&title[..n as usize])
+                            .contains("rtools-selection-fixture")
+                        {
+                            crate::platform::window::force_foreground(hwnd);
+                            activated = true;
+                            break;
+                        }
+                    }
+                }
+            }
             if let Some(f) = Focus::current()
                 && f.pid == child.id()
             {
@@ -632,6 +688,23 @@ mod tests {
         }
         assert_eq!(middle.as_deref(), Some("rtools 测试"));
         assert_eq!(keyboard, middle);
+    }
+
+    #[test]
+    fn chromium_child_can_report_an_empty_range_inside_selected_message() {
+        for kind in [
+            UIA_GroupControlTypeId,
+            UIA_TextControlTypeId,
+            UIA_PaneControlTypeId,
+        ] {
+            assert!(needs_document(kind, Some("")));
+            assert!(needs_document(kind, None));
+            assert!(!needs_document(kind, Some("selected")));
+        }
+        for kind in [UIA_EditControlTypeId, UIA_DocumentControlTypeId] {
+            assert!(!needs_document(kind, Some("")));
+            assert!(!needs_document(kind, None));
+        }
     }
 
     #[test]

@@ -4,6 +4,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HomeMode {
+    #[default]
+    List,
+    Aggregate,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppRecord {
+    pub name: String,
+    pub target: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Shortcuts {
@@ -48,6 +62,9 @@ pub struct Store {
     /// Individually added applications, never their parent directories.
     pub app_files: Vec<PathBuf>,
     pub enabled_plugins: crate::plugins::Approvals,
+    pub home_mode: HomeMode,
+    pub recent_apps: Vec<AppRecord>,
+    pub pinned_apps: Vec<AppRecord>,
 }
 
 pub fn directory() -> Option<PathBuf> {
@@ -85,10 +102,35 @@ impl Store {
             .map_err(|_| "无法写入设置，请检查文件权限".to_owned())
     }
 
-    pub fn record_launch(&mut self, target: &str) {
-        let count = self.usage.entry(target.to_string()).or_default();
+    pub fn record_launch(&mut self, record: AppRecord) {
+        let count = self.usage.entry(record.target.clone()).or_default();
         *count = count.saturating_add(1);
-        let _ = self.save();
+        self.forget_recent(&record.target);
+        self.recent_apps.insert(0, record);
+        self.recent_apps.truncate(64);
+    }
+
+    pub fn forget_recent(&mut self, target: &str) {
+        self.recent_apps
+            .retain(|a| !a.target.eq_ignore_ascii_case(target));
+    }
+
+    pub fn is_pinned(&self, target: &str) -> bool {
+        self.pinned_apps
+            .iter()
+            .any(|a| a.target.eq_ignore_ascii_case(target))
+    }
+
+    pub fn toggle_pin(&mut self, record: &AppRecord) {
+        if let Some(index) = self
+            .pinned_apps
+            .iter()
+            .position(|app| app.target.eq_ignore_ascii_case(&record.target))
+        {
+            self.pinned_apps.remove(index);
+        } else {
+            self.pinned_apps.push(record.clone());
+        }
     }
 }
 
@@ -102,6 +144,43 @@ mod tests {
             serde_json::from_str(r#"{"middle_translation":false,"hold_ms":850}"#).unwrap();
         assert_eq!(shortcuts.middle_delay(), None);
         assert_eq!(shortcuts.hold_ms, 850);
+    }
+
+    #[test]
+    fn home_mode_and_app_records_survive_loading_existing_state() {
+        let json = r#"{"usage":{"app.exe":4},"home_mode":"aggregate","recent_apps":[{"name":"Editor","target":"C:\\Editor.exe"}],"pinned_apps":[{"name":"Editor","target":"C:\\Editor.exe"}]}"#;
+        let store: Store = serde_json::from_str(json).unwrap();
+        let saved = serde_json::to_value(store).unwrap();
+        assert_eq!(saved["home_mode"], "aggregate");
+        assert_eq!(saved["recent_apps"][0]["target"], r#"C:\Editor.exe"#);
+    }
+
+    #[test]
+    fn recent_apps_follow_launch_order_independently_of_pins_and_counts() {
+        let mut store = Store::default();
+        let app = |name: &str| AppRecord {
+            name: name.into(),
+            target: format!("{name}.exe"),
+        };
+        for name in ["first", "first", "second", "third", "SECOND"] {
+            store.record_launch(app(name));
+        }
+        assert_eq!(
+            store.recent_apps,
+            [app("SECOND"), app("third"), app("first")]
+        );
+        store.toggle_pin(&app("first"));
+        assert!(store.is_pinned("FIRST.exe"));
+        for i in 0..70 {
+            store.record_launch(app(&i.to_string()));
+        }
+        assert_eq!(store.recent_apps.len(), 64);
+        assert_eq!(store.pinned_apps, [app("first")]);
+        store.toggle_pin(&app("FIRST"));
+        assert!(store.pinned_apps.is_empty());
+        store.forget_recent("69.exe");
+        assert_eq!(store.recent_apps[0], app("68"));
+        assert_eq!(store.usage["69.exe"], 1);
     }
 
     #[test]

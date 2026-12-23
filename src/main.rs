@@ -4,6 +4,7 @@ mod app_drop;
 mod calc;
 mod file_ui;
 mod files;
+mod home;
 mod hotkeys;
 mod platform;
 mod plugin_ui;
@@ -28,6 +29,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use store::{AppRecord, HomeMode};
 use theme::{Palette, glyph};
 use translate::Translation;
 use windows_sys::Win32::Foundation::HWND;
@@ -47,7 +49,7 @@ enum Signal {
     Activate,
     /// Selected text grabbed from another app (None if nothing was selected).
     Selection(selection::Capture, selection::Trigger, Option<String>),
-    Opened(Result<Option<String>, String>),
+    Opened(Result<Option<AppRecord>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +163,7 @@ struct App {
     translate_label: String,
     notice: Option<(String, Instant)>,
     last_height: f32,
+    aggregate_expanded: bool,
 }
 
 fn spawn_indexer(ctx: &egui::Context, dirs: &[PathBuf]) -> mpsc::Receiver<Index> {
@@ -296,6 +299,7 @@ impl App {
             translate_label: String::new(),
             notice: None,
             last_height: 0.0,
+            aggregate_expanded: false,
         }
     }
 
@@ -429,6 +433,7 @@ impl App {
 
     fn reset_session(&mut self, ctx: &egui::Context) {
         self.resume_until = None;
+        self.aggregate_expanded = false;
         self.settings = settings::Draft::default();
         self.tr_rx = None;
         self.tr_state = TrState::Loading;
@@ -516,7 +521,12 @@ impl App {
                     } else {
                         shell::open(&target)
                     };
-                    let _ = tx.send(Signal::Opened(result.map(|()| record.then_some(target))));
+                    let _ = tx.send(Signal::Opened(result.map(|()| {
+                        record.then_some(AppRecord {
+                            name: item.title,
+                            target,
+                        })
+                    })));
                     repaint.request_repaint();
                 });
                 self.hide(ctx);
@@ -664,8 +674,11 @@ impl App {
                         self.show_selection(ctx, trigger, text);
                     }
                 }
-                Signal::Opened(Ok(Some(target))) => {
-                    self.store.record_launch(&target);
+                Signal::Opened(Ok(Some(record))) => {
+                    self.store.record_launch(record);
+                    if let Err(error) = self.store.save() {
+                        self.notify(error);
+                    }
                 }
                 Signal::Opened(Ok(None)) => {}
                 Signal::Opened(Err(msg)) => {
@@ -1095,6 +1108,13 @@ impl App {
             self.on_query_changed();
             input.request_focus();
             ctx.request_repaint();
+        }
+        if self.view == View::Apps
+            && self.query.trim().is_empty()
+            && self.store.home_mode == HomeMode::Aggregate
+        {
+            self.aggregate_view(ui, ctx);
+            return;
         }
         if (self.query.trim().is_empty() && matches!(self.files, Files::Idle))
             || matches!(self.view, View::Result(_))

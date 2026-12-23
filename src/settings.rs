@@ -2,7 +2,7 @@
 use super::{
     App, View, divider, egui, hotkeys,
     platform::startup,
-    store::{Shortcuts, Store},
+    store::{HomeMode, Shortcuts, Store},
     theme::{self, Palette, glyph},
 };
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, pos2, vec2};
@@ -32,6 +32,7 @@ pub(crate) struct Draft {
     saved_startup: Option<bool>,
     pub dirs: Vec<PathBuf>,
     pub app_files: Vec<PathBuf>,
+    pub home_mode: HomeMode,
     pub drop_note: Option<String>,
     pub recording: Option<Slot>,
     pub error: Option<String>,
@@ -45,6 +46,7 @@ impl Draft {
                 .is_some_and(|saved| saved != self.startup)
             || self.dirs != store.app_dirs
             || self.app_files != store.app_files
+            || self.home_mode != store.home_mode
     }
 
     pub fn record(&mut self, result: Result<HotKey, String>) {
@@ -144,6 +146,7 @@ impl App {
             shortcuts: self.store.shortcuts.clone(),
             dirs: self.store.app_dirs.clone(),
             app_files: self.store.app_files.clone(),
+            home_mode: self.store.home_mode,
             ..Default::default()
         };
         self.set_query(ctx, View::Settings, String::new());
@@ -170,6 +173,7 @@ impl App {
             shortcuts: self.settings.shortcuts.clone(),
             app_dirs: self.settings.dirs.clone(),
             app_files: self.settings.app_files.clone(),
+            home_mode: self.settings.home_mode,
             ..self.store.clone()
         };
         let previous = &self.store.shortcuts;
@@ -347,6 +351,23 @@ impl App {
         ui.add_space(10.);
         divider(ui, &p);
         ui.add_space(8.);
+        let mode = heading(ui, &p, "首页显示模式", "聚合模式显示固定和最近使用的应用");
+        for (value, label, inset) in [
+            (HomeMode::List, "列表模式", 100.),
+            (HomeMode::Aggregate, "聚合模式", 0.),
+        ] {
+            let (bg, fg) = if draft.home_mode == value {
+                (p.selected, p.accent)
+            } else {
+                (p.chip, p.subtext)
+            };
+            if button(ui, right(mode, inset, 92.), label, bg, fg).clicked() {
+                draft.home_mode = value;
+            }
+        }
+        ui.add_space(8.);
+        divider(ui, &p);
+        ui.add_space(8.);
         if draft.saved_startup.is_some() {
             let r = heading(ui, &p, "开机启动", "登录 Windows 后在后台运行，不弹出面板");
             toggle(ui, &p, r, "开机启动", &mut draft.startup);
@@ -360,6 +381,7 @@ impl App {
         }
         ui.add_space(8.);
         divider(ui, &p);
+
         let actions = row(ui, 62.);
         let reset = Rect::from_center_size(actions.left_center() + vec2(58., 0.), vec2(116., 34.));
         if button(ui, reset, "恢复默认按键", Color32::TRANSPARENT, p.subtext)

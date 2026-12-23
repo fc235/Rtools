@@ -89,12 +89,15 @@ impl Launcher {
     }
 
     fn click(&mut self, x: f32, y: f32) {
-        let pos = pos2(x, y);
+        self.click_button(pos2(x, y), egui::PointerButton::Primary);
+    }
+
+    fn click_button(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
         self.frame(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.frame(vec![Event::PointerButton {
                 pos,
-                button: egui::PointerButton::Primary,
+                button,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             }]);
@@ -1671,6 +1674,159 @@ fn invalid_expression_and_repeated_enter_do_not_launch_apps() {
     assert!(ui.app.items.is_empty());
 }
 
+fn rendered_text(ui: &mut Launcher) -> Vec<(String, egui::Pos2)> {
+    let mut frame = eframe::Frame::_new_kittest();
+    let output = ui.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(WIDTH, 620.))),
+            ..Default::default()
+        },
+        |root| eframe::App::ui(&mut ui.app, root, &mut frame),
+    );
+    let labels = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                Some((t.galley.text().to_string(), t.pos + t.galley.size() / 2.))
+            }
+            _ => None,
+        })
+        .collect();
+    output.drop_without_applying_deltas();
+    labels
+}
+
+#[test]
+fn aggregate_grid_has_eight_columns_and_two_recent_rows_beside_pins() {
+    let mut ui = Launcher::new();
+    ui.app.store.home_mode = HomeMode::Aggregate;
+    ui.app.store.recent_apps = (0..19)
+        .map(|i| AppRecord {
+            name: format!("App{i}"),
+            target: format!(r"C:\Apps\App{i}.lnk"),
+        })
+        .collect();
+    ui.app
+        .store
+        .pinned_apps
+        .push(ui.app.store.recent_apps[18].clone());
+    ui.frame(vec![]);
+    let labels = rendered_text(&mut ui);
+    let point = |name: &str| {
+        labels
+            .iter()
+            .find(|(s, _)| s == name)
+            .unwrap_or_else(|| panic!("missing {name} in {labels:?}"))
+            .1
+    };
+    assert!(point("已固定").y < point("最近使用").y);
+    assert!(point("App18").y < point("App0").y);
+    assert_eq!(point("App0").y, point("App7").y);
+    assert_eq!(point("App0").x, point("App8").x);
+    assert!(point("App15").y > point("App7").y);
+    assert!(!labels.iter().any(|(s, _)| s == "App16"));
+    let expand = point("展开");
+    ui.click(expand.x, expand.y);
+    assert!(rendered_text(&mut ui).iter().any(|(s, _)| s == "App17"));
+    ui.click(expand.x, expand.y);
+    assert!(!ui.app.aggregate_expanded);
+    ui.type_text("wx");
+    assert_eq!(ui.app.items[0].kind, Kind::App);
+    assert!(!rendered_text(&mut ui).iter().any(|(s, _)| s == "最近使用"));
+    ui.press(Key::Escape);
+    assert!(rendered_text(&mut ui).iter().any(|(s, _)| s == "最近使用"));
+}
+
+#[test]
+fn aggregate_save_and_context_menu_in_isolated_profile() {
+    use std::env;
+    const PROFILE: &str = "RTOOLS_TEST_HOME_PROFILE";
+    let Some(root) = env::var_os(PROFILE) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interaction_tests::aggregate_save_and_context_menu_in_isolated_profile",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("APPDATA", tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(tmp.path().join("rtools/state.json").is_file());
+        return;
+    };
+    assert_eq!(env::var_os("APPDATA"), Some(root));
+    let mut ui = Launcher::new();
+    let point = |ui: &mut Launcher, name: &str| {
+        let labels = rendered_text(ui);
+        labels
+            .iter()
+            .find(|(s, _)| s == name)
+            .unwrap_or_else(|| panic!("missing {name} in {labels:?}"))
+            .1
+    };
+    let click = |ui: &mut Launcher, name: &str| {
+        let pos = point(ui, name);
+        ui.click(pos.x, pos.y);
+    };
+    ui.click(700., 32.);
+    click(&mut ui, "聚合模式");
+    click(&mut ui, "保存并生效");
+    assert_eq!(store::Store::load().home_mode, HomeMode::Aggregate);
+    let record = AppRecord {
+        name: "Example".into(),
+        target: "example.lnk".into(),
+    };
+    for result in [Ok(None), Err("failed".into())] {
+        ui.app.sender.send(Signal::Opened(result)).unwrap();
+        ui.app.handle_signals(&ui.ctx);
+        assert!(ui.app.store.recent_apps.is_empty());
+    }
+    ui.app
+        .sender
+        .send(Signal::Opened(Ok(Some(record.clone()))))
+        .unwrap();
+    ui.app.handle_signals(&ui.ctx);
+    assert_eq!(
+        store::Store::load().recent_apps,
+        std::slice::from_ref(&record)
+    );
+    for (label, pinned) in [
+        ("固定到首页", true),
+        ("取消固定", false),
+        ("移除最近记录", false),
+    ] {
+        let pos = point(&mut ui, "Example");
+        ui.click_button(pos, egui::PointerButton::Secondary);
+        click(&mut ui, label);
+        assert_eq!(store::Store::load().is_pinned(&record.target), pinned);
+    }
+    assert!(store::Store::load().recent_apps.is_empty());
+}
+
+#[test]
+fn aggregate_setting_cancel_and_empty_home() {
+    let mut ui = Launcher::new();
+    ui.click(700., 32.);
+    let (_, pos) = rendered_text(&mut ui)
+        .into_iter()
+        .find(|(s, _)| s == "聚合模式")
+        .unwrap();
+    ui.click(pos.x, pos.y);
+    assert_eq!(ui.app.settings.home_mode, HomeMode::Aggregate);
+    ui.press(Key::Escape);
+    assert_eq!(ui.app.store.home_mode, HomeMode::List);
+    ui.app.store.home_mode = HomeMode::Aggregate;
+    assert!(
+        rendered_text(&mut ui)
+            .iter()
+            .any(|(s, _)| s.contains("从这里启动"))
+    );
+}
+
 #[test]
 fn file_error_can_be_retried_and_results_do_not_survive_escape() {
     let mut ui = Launcher::new();
@@ -1678,6 +1834,11 @@ fn file_error_can_be_retried_and_results_do_not_survive_escape() {
     ui.press(Key::Enter);
     ui.type_text("report");
     ui.app.files = Files::Failed(everything::UNAVAILABLE);
+    assert!(
+        rendered_text(&mut ui)
+            .iter()
+            .any(|(s, _)| s == everything::UNAVAILABLE)
+    );
     ui.press(Key::Enter);
     ui.assert_input("report");
     assert!(matches!(&ui.app.files, Files::Waiting {text,..} if text == "report"));

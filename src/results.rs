@@ -81,7 +81,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(
+    pub(super) fn new(
         kind: Kind,
         title: impl Into<String>,
         subtitle: impl Into<String>,
