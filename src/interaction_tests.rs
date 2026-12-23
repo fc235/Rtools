@@ -1,0 +1,1697 @@
+//! Drive the actual search bar without registering system hotkeys or opening a window.
+use super::*;
+use egui::{Event, Key};
+
+struct Launcher {
+    ctx: egui::Context,
+    app: App,
+}
+
+impl Launcher {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        let mut app = App::launcher(&ctx, Palette::light());
+        app.index = Some(Index::new(vec![
+            search::Entry::new("微信".into(), "wx.lnk".into()),
+            search::Entry::new("工具 2026".into(), "tools.lnk".into()),
+        ]));
+        app.show_label = "Ctrl+Space".into();
+        app.translate_label = "Alt+Q".into();
+        app.store.usage.insert("wx.lnk".into(), 12);
+        app.refresh();
+        let mut launcher = Self { ctx, app };
+        launcher.frame(vec![]);
+        launcher
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        let commands = self.frame_commands(events);
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+            "unexpected clipboard write: {commands:?}"
+        );
+    }
+
+    fn frame_commands(&mut self, events: Vec<Event>) -> Vec<egui::OutputCommand> {
+        self.raw_frame(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(WIDTH, 600.))),
+                events,
+                ..Default::default()
+            },
+            false,
+        )
+    }
+
+    fn raw_frame(&mut self, mut raw: egui::RawInput, logic: bool) -> Vec<egui::OutputCommand> {
+        eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut raw);
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = self.ctx.run_ui(raw, |ui| {
+            if logic {
+                eframe::App::logic(&mut self.app, ui.ctx(), &mut frame);
+            }
+            eframe::App::ui(&mut self.app, ui, &mut frame);
+        });
+        let commands = output.platform_output.commands.clone();
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    fn focus_frame(&mut self, focused: bool, mut raw: egui::RawInput) {
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0., 0.), vec2(WIDTH, 620.)));
+        raw.focused = focused;
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .focused = Some(focused);
+        self.raw_frame(raw, true);
+    }
+
+    fn wait_for_plugins(&mut self) {
+        let start = Instant::now();
+        while self.app.plugins.loading() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            self.app.poll_workers(&self.ctx);
+            std::thread::yield_now();
+        }
+        self.frame(vec![]);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
+    }
+
+    fn press(&mut self, key: Key) {
+        self.frame(keystroke(key).into());
+        self.frame(vec![]);
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        let pos = pos2(x, y);
+        self.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        self.frame(vec![]);
+    }
+
+    fn drag_panel(&mut self, x: f32, y: f32, button: egui::PointerButton) -> usize {
+        let pos = pos2(x, y);
+        self.frame(vec![Event::PointerMoved(pos)]);
+        let end = pos + vec2(36., 0.);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut starts = 0;
+        for event in [
+            pointer(pos, true),
+            Event::PointerMoved(end),
+            pointer(end, false),
+        ] {
+            let mut frame = eframe::Frame::_new_kittest();
+            let output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(WIDTH, 600.))),
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut self.app, ui, &mut frame),
+            );
+            starts += output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag))
+                .count();
+            output.drop_without_applying_deltas();
+        }
+        starts
+    }
+
+    fn assert_input(&self, expected: &str) {
+        assert!(self.app.visible);
+        assert_eq!(self.app.query, expected);
+        assert!(self.ctx.memory(|m| m.has_focus(input_id())));
+        let state = egui::TextEdit::load_state(&self.ctx, input_id()).unwrap();
+        let caret = state.cursor.char_range().unwrap();
+        assert!(caret.is_empty());
+        assert_eq!(
+            caret.primary.index,
+            egui::text::CharIndex(expected.chars().count())
+        );
+    }
+}
+
+fn keystroke(key: Key) -> [Event; 2] {
+    [true, false].map(|pressed| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    })
+}
+
+#[test]
+fn drag_panel_from_search_icon_free_space_and_headers() {
+    use egui::PointerButton::Primary;
+    let mut ui = Launcher::new();
+    assert_eq!(ui.drag_panel(31., 32., Primary), 1);
+    assert_eq!(ui.drag_panel(310., 32., Primary), 1);
+    ui.type_text("hello world");
+    assert_eq!(ui.drag_panel(310., 32., Primary), 1);
+    ui.assert_input("hello world");
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Middle, Some("example".into()));
+    assert_eq!(ui.drag_panel(31., 32., Primary), 1);
+    assert_eq!(ui.drag_panel(300., ui.app.last_height - 16., Primary), 1);
+    ui.app.view = View::Translate;
+    ui.app.tr_source = "hello".into();
+    assert_eq!(ui.drag_panel(230., 27., Primary), 1);
+    ui.app.open_settings(&ui.ctx);
+    assert_eq!(ui.drag_panel(230., 27., Primary), 1);
+    ui.app.settings.page = settings::Page::Plugins;
+    assert_eq!(ui.drag_panel(230., 27., Primary), 1);
+}
+
+#[test]
+fn drag_panel_leaves_text_selection_buttons_and_sliders_alone() {
+    use egui::PointerButton::{Middle, Primary, Secondary};
+    let mut ui = Launcher::new();
+    assert_eq!(ui.drag_panel(31., 32., Secondary), 0);
+    assert_eq!(ui.drag_panel(31., 32., Middle), 0);
+    assert_eq!(ui.drag_panel(700., 32., Primary), 0);
+    ui.type_text("select this text");
+    assert_eq!(ui.drag_panel(64., 32., Primary), 0);
+    let cursor = egui::TextEdit::load_state(&ui.ctx, input_id())
+        .unwrap()
+        .cursor
+        .char_range()
+        .unwrap();
+    assert!(!cursor.is_empty());
+    ui.app.open_settings(&ui.ctx);
+    assert_eq!(ui.drag_panel(597., 27., Primary), 0);
+    assert_eq!(ui.drag_panel(515., 233., Primary), 0);
+    assert_ne!(ui.app.settings.shortcuts.hold_ms, 500);
+}
+
+#[test]
+#[ignore = "briefly focuses native Windows test controls for UI Automation"]
+fn live_middle_selection() {
+    use crate::platform::wide;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{
+        Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*,
+    };
+    let mut ui = Launcher::new();
+    for (class, style, selection_end, expected) in [
+        ("LISTBOX", LBS_MULTIPLESEL as u32, 0, "first.txt\nlast.txt"),
+        ("EDIT", 0, 5, "Hello"),
+        ("EDIT", 0, 0, ""),
+        ("EDIT", ES_PASSWORD as u32, 5, ""),
+    ] {
+        ui.app.hide(&ui.ctx);
+        // Give the clipboard fallback a real owner while the fixture is active.
+        let (hwnd, control) = unsafe {
+            let root = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                180,
+                90,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            let w = CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                wide("Hello world").as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                0,
+                0,
+                180,
+                90,
+                root,
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!w.is_null());
+            window::force_foreground(root);
+            SetFocus(w);
+            if class == "EDIT" {
+                SendMessageW(w, EM_SETSEL, 0, selection_end);
+            } else {
+                for name in ["first.txt", "skip.txt", "last.txt"] {
+                    SendMessageW(w, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+                }
+                SendMessageW(w, LB_SETSEL, 1, 0);
+                SendMessageW(w, LB_SETSEL, 1, 2);
+            }
+            (root, w)
+        };
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        ui.app.hwnd = owner as isize;
+        // Simulate a hold only once the fixture has continuous foreground focus.
+        let start = Instant::now();
+        let mut focused_since = start;
+        let mut last_activation = start;
+        let mut sent = false;
+        while !ui.app.visible && start.elapsed() < Duration::from_secs(5) {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !sent && GetForegroundWindow() != hwnd {
+                    focused_since = Instant::now();
+                    if last_activation.elapsed() >= Duration::from_millis(500) {
+                        window::force_foreground(hwnd);
+                        last_activation = Instant::now();
+                    }
+                } else if !sent && focused_since.elapsed() >= Duration::from_millis(500) {
+                    SetFocus(control);
+                    ui.app.sender.send(Signal::Middle(hwnd as isize)).unwrap();
+                    sent = true;
+                }
+            }
+            ui.app.handle_signals(&ui.ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        unsafe {
+            DestroyWindow(hwnd);
+            DestroyWindow(owner);
+        }
+        assert!(sent, "test control never gained foreground focus");
+        ui.frame(vec![]);
+        assert!(
+            ui.app.visible,
+            "panel failed to open for {class} style {style} expected {expected:?}"
+        );
+        ui.assert_input(expected);
+        assert!(ui.app.tr_rx.is_none());
+    }
+}
+
+#[test]
+fn middle_hold_opens_a_fresh_panel_even_when_the_source_exposes_no_text() {
+    let mut ui = Launcher::new();
+    ui.type_text("stale");
+    ui.app.hide_on_blur(&ui.ctx);
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Middle, None);
+    ui.frame(vec![]);
+    ui.assert_input("");
+    ui.frame(vec![Event::Paste("quit".into())]);
+    assert!(
+        ui.app
+            .items
+            .iter()
+            .any(|item| item.action == Action::Translate("quit".into()))
+    );
+    assert!(ui.app.items.iter().all(|item| item.action != Action::Quit));
+    assert!(ui.app.tr_rx.is_none());
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Keyboard, None);
+    ui.frame(vec![]);
+    ui.assert_input("fy ");
+}
+
+#[test]
+fn middle_hold_does_not_auto_translate_or_execute_the_selection() {
+    let mut ui = Launcher::new();
+    let text = "x".repeat(translate::MAX_CHARS + 1);
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Middle, Some(text.clone()));
+    assert!(ui.app.tr_rx.is_none());
+    assert!(ui.app.plugin_task.is_none());
+    assert_eq!(ui.app.query, text);
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Keyboard, Some(text));
+    assert_eq!(ui.app.view, View::Translate);
+    assert!(ui.app.tr_rx.is_some());
+}
+
+#[test]
+fn middle_hold_offers_only_explicit_actions_and_keeps_the_selection_as_data() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
+    let text = "/lower  Hello\n世界";
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Middle, Some(text.into()));
+    ui.frame(vec![]);
+    ui.assert_input(text);
+    assert!(ui.app.items.iter().all(|i| i.kind != Kind::Plugin));
+    assert_eq!(ui.app.items[0].action, Action::Translate(text.into()));
+    ui.app.store.enabled_plugins = ui
+        .app
+        .plugins
+        .catalog
+        .toggle("text-tools", &Default::default())
+        .unwrap();
+    ui.app.refresh();
+    assert_eq!(ui.app.items.len(), 4);
+    ui.press(Key::ArrowDown);
+    assert_eq!(
+        ui.app.items[ui.app.selected].action,
+        Action::RunPlugin {
+            id: "text-tools".into(),
+            keyword: "upper".into(),
+            input: text.into(),
+        }
+    );
+    assert!(ui.app.plugin_task.is_none());
+    assert!(ui.app.tr_rx.is_none());
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Middle, Some("quit".into()));
+    ui.frame(vec![]);
+    assert!(ui.app.items.iter().all(|i| i.action != Action::Quit));
+    ui.type_text("!");
+    assert_eq!(ui.app.items[0].action, Action::Translate("quit!".into()));
+}
+
+#[test]
+fn middle_button_is_independent_of_the_translation_shortcut() {
+    let mut ui = Launcher::new();
+    ui.app.update_labels();
+    assert_eq!(ui.app.translate_label, "未启用");
+    ui.app.hotkeys.active.translate = Some(hotkeys::parse("Alt+Q").unwrap());
+    ui.app.update_labels();
+    assert_eq!(ui.app.translate_label, "Alt+Q");
+}
+
+#[test]
+#[ignore = "runs the bundled text plugin with a temporary profile"]
+fn live_middle_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
+    ui.app.store.enabled_plugins = ui
+        .app
+        .plugins
+        .catalog
+        .toggle("text-tools", &Default::default())
+        .unwrap();
+    let text = "/lower  Hello\n世界";
+    ui.app
+        .show_selection(&ui.ctx, selection::Trigger::Middle, Some(text.into()));
+    ui.frame(vec![]);
+    ui.press(Key::ArrowDown);
+    ui.press(Key::Enter);
+    let start = Instant::now();
+    while ui.app.plugin_task.as_ref().unwrap().result.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(12));
+        ui.app.poll_workers(&ui.ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        ui.app.plugin_task.as_ref().unwrap().result,
+        Some(Ok(text.to_uppercase()))
+    );
+    ui.press(Key::Escape);
+    ui.assert_input(text);
+    assert_eq!(ui.app.items.len(), 4);
+}
+
+#[test]
+fn plugin_manager_is_explicit_and_escape_returns_to_the_single_bar() {
+    let mut ui = Launcher::new();
+    for query in ["plugins", "插件"] {
+        ui.type_text(query);
+        assert_eq!(ui.app.items.len(), 1, "{query}");
+        assert_eq!(ui.app.items[0].title, "插件管理");
+        ui.press(Key::Enter);
+        assert_eq!(ui.app.view, View::Settings);
+        assert!(ui.app.last_height > 150.);
+        ui.press(Key::Escape);
+        ui.assert_input("");
+        assert_eq!(ui.app.last_height, INPUT_H);
+    }
+}
+
+#[test]
+fn plugin_page_preserves_the_settings_draft_and_is_not_a_home_tile() {
+    let mut ui = Launcher::new();
+    ui.click(700., 32.);
+    ui.click(716., 233.);
+    assert!(!ui.app.settings.shortcuts.middle_panel);
+    ui.click(597., 27.);
+    assert_eq!(ui.app.settings.page, settings::Page::Plugins);
+    // Opening Explorer loses focus, which normally resets the settings draft.
+    ui.click(571., 27.);
+    assert!(matches!(&ui.app.settings.plugin_message, Some(Err(msg)) if msg.contains("保存")));
+    ui.press(Key::Escape);
+    assert_eq!(ui.app.settings.page, settings::Page::General);
+    assert!(!ui.app.settings.shortcuts.middle_panel);
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert!(ui.app.store.shortcuts.middle_panel);
+}
+
+#[test]
+fn manage_plugins_save_reload_and_disable_in_isolated_profile() {
+    // Exercise the real settings buttons and JSON file without touching the user profile.
+    use std::{env, fs};
+    const PROFILE: &str = "RTOOLS_ISOLATED_PLUGIN_TEST";
+    let Some(profile) = env::var_os(PROFILE) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interaction_tests::manage_plugins_save_reload_and_disable_in_isolated_profile",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("APPDATA", tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(tmp.path().join("rtools/state.json").is_file());
+        return;
+    };
+    assert_eq!(env::var_os("APPDATA"), Some(profile));
+    let base = store::directory().unwrap();
+    let root = base.join("plugins");
+    let mut ui = Launcher::new();
+    ui.app.plugins.root = Some(root.clone());
+    ui.app.plugins.reload(&ui.ctx);
+    ui.wait_for_plugins();
+    ui.type_text("settings");
+    ui.press(Key::Enter);
+    ui.click(716., 233.); // unsaved change to the middle button
+    ui.click(597., 27.);
+    ui.click(470., 27.); // install example
+    ui.wait_for_plugins();
+    assert!(root.join("text-tools/main.ps1").is_file());
+    assert_eq!(ui.app.plugins.catalog.plugins.len(), 1);
+    assert!(ui.app.store.enabled_plugins.is_empty());
+    // A failed write must not activate code in memory.
+    fs::create_dir(base.join("state.json.tmp")).unwrap();
+    ui.click(700., 165.);
+    assert!(matches!(ui.app.settings.plugin_message, Some(Err(_))));
+    assert!(ui.app.store.enabled_plugins.is_empty());
+    fs::remove_dir(base.join("state.json.tmp")).unwrap();
+    ui.click(700., 165.);
+    assert!(ui.app.store.enabled_plugins.contains_key("text-tools"));
+    assert!(store::Store::load().shortcuts.middle_panel);
+    ui.press(Key::Escape);
+    ui.click(684., ui.app.last_height - 30.); // save other settings after enabling
+    let saved = store::Store::load();
+    assert!(!saved.shortcuts.middle_panel);
+    assert_eq!(saved.usage["wx.lnk"], 12);
+    assert!(saved.enabled_plugins.contains_key("text-tools"));
+    let mut ui = Launcher::new();
+    ui.app.store = saved;
+    ui.app.plugins.root = Some(root.clone());
+    ui.app.plugins.reload(&ui.ctx);
+    ui.wait_for_plugins();
+    ui.type_text("/upper hello");
+    assert!(matches!(&ui.app.items[0].action, Action::RunPlugin { .. }));
+    ui.press(Key::Escape);
+    ui.type_text("plugins");
+    ui.press(Key::Enter);
+    let manifest = root.join("text-tools/plugin.json");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("upper", "newname"),
+    )
+    .unwrap();
+    ui.click(694., 27.); // reload
+    ui.wait_for_plugins();
+    assert_eq!(
+        ui.app
+            .plugins
+            .catalog
+            .commands(&ui.app.store.enabled_plugins)
+            .count(),
+        0
+    );
+    ui.click(700., 165.); // approve the changed plugin
+    ui.press(Key::Escape);
+    ui.type_text("/newname hi");
+    assert!(matches!(&ui.app.items[0].action, Action::RunPlugin { .. }));
+    ui.press(Key::Escape);
+    ui.type_text("插件");
+    ui.press(Key::Enter);
+    ui.click(700., 165.);
+    ui.press(Key::Escape);
+    ui.type_text("/newname hi");
+    assert!(ui.app.items.is_empty());
+    assert!(store::Store::load().enabled_plugins.is_empty());
+    assert!(manifest.is_file());
+}
+
+#[test]
+fn slash_commands_only_complete_before_an_exact_match_and_never_run_while_typing() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
+    ui.type_text("/upper hello");
+    assert!(ui.app.items.is_empty());
+    ui.app.store.enabled_plugins = ui
+        .app
+        .plugins
+        .catalog
+        .toggle("text-tools", &Default::default())
+        .unwrap();
+    ui.press(Key::Escape);
+    ui.type_text("upper hello");
+    assert!(ui.app.items.is_empty());
+    ui.press(Key::Escape);
+    ui.type_text("/");
+    assert_eq!(ui.app.items.len(), 3);
+    assert!(ui.app.items.iter().all(|i| i.kind == Kind::Plugin));
+    ui.type_text("UP");
+    assert_eq!(ui.app.items.len(), 1);
+    ui.press(Key::Enter);
+    ui.assert_input("/upper ");
+    ui.type_text("你好  abc; & %  ");
+    assert_eq!(
+        ui.app.items[0].action,
+        Action::RunPlugin {
+            id: "text-tools".into(),
+            keyword: "upper".into(),
+            input: "你好  abc; & %  ".into()
+        }
+    );
+    assert!(ui.app.plugin_task.is_none());
+    ui.press(Key::Escape);
+    ui.type_text("/up something");
+    assert!(ui.app.items.is_empty());
+    ui.press(Key::Escape);
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("/upper hello");
+    assert!(ui.app.items.is_empty());
+    assert!(matches!(&ui.app.files, Files::Waiting { text, .. } if text == "/upper hello"));
+}
+
+#[test]
+fn slash_shows_no_stale_action_while_a_reload_is_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.root = Some(dir.path().to_owned());
+    ui.app.plugins.reload(&ui.ctx);
+    ui.type_text("/");
+    assert!(ui.app.items.is_empty());
+    ui.wait_for_plugins();
+    assert_eq!(ui.app.items[0].action, Action::Plugins);
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.settings.page, settings::Page::PluginsOnly);
+}
+
+#[test]
+#[ignore = "runs the approved bundled PowerShell script with a temporary profile"]
+fn live_plugin_search_result_and_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
+    ui.app.store.enabled_plugins = ui
+        .app
+        .plugins
+        .catalog
+        .toggle("text-tools", &Default::default())
+        .unwrap();
+    ui.type_text("/lower QUIT");
+    ui.press(Key::Enter);
+    let start = Instant::now();
+    while ui.app.plugin_task.as_ref().unwrap().result.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(12));
+        ui.app.poll_workers(&ui.ctx);
+        ui.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        ui.app.plugin_task.as_ref().unwrap().result,
+        Some(Ok("quit".into()))
+    );
+    let ctrl_enter = keystroke(Key::Enter).map(|mut event| {
+        if let Event::Key { modifiers, .. } = &mut event {
+            modifiers.ctrl = true;
+            modifiers.command = true;
+        }
+        event
+    });
+    let commands = ui.frame_commands(ctrl_enter.to_vec());
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "quit")),
+        "{commands:?}"
+    );
+    assert_eq!(ui.app.query, "/lower QUIT");
+    ui.press(Key::Enter);
+    ui.assert_input("quit");
+    ui.app.refresh();
+    assert!(
+        ui.app.items.is_empty(),
+        "returned text must not become an action"
+    );
+    ui.press(Key::Enter);
+    ui.assert_input("quit");
+    ui.press(Key::Escape);
+    ui.type_text("/upper hello");
+    ui.press(Key::Enter);
+    assert!(ui.app.plugin_task.is_some());
+    ui.press(Key::Escape);
+    ui.assert_input("/upper hello");
+    assert!(ui.app.plugin_task.is_none());
+    ui.press(Key::Enter);
+    ui.type_text(" again");
+    assert!(ui.app.plugin_task.is_none());
+    ui.press(Key::Enter);
+    ui.app.hide(&ui.ctx);
+    assert!(ui.app.plugin_task.is_none());
+    assert!(!ui.app.visible);
+}
+
+#[test]
+fn settings_open_only_on_demand_and_escape_restores_the_search_bar() {
+    let mut ui = Launcher::new();
+    ui.type_text("设置");
+    ui.press(Key::Enter);
+    assert!(ui.app.last_height > 300.0);
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert_eq!(ui.app.last_height, INPUT_H);
+    let mut keys = keystroke(Key::Comma);
+    for event in &mut keys {
+        if let Event::Key { modifiers, .. } = event {
+            *modifiers = egui::Modifiers::CTRL;
+        }
+    }
+    ui.frame(keys.into());
+    ui.frame(vec![]);
+    assert!(ui.app.last_height > 300.0);
+    ui.press(Key::Escape);
+    ui.assert_input("");
+}
+
+#[test]
+fn recording_only_updates_the_draft_and_escape_cancels_one_level_at_a_time() {
+    let mut ui = Launcher::new();
+    ui.type_text("settings");
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.view, View::Settings);
+    ui.app.settings.recording = Some(settings::Slot::Show);
+    ui.press(Key::A);
+    assert!(ui.app.settings.error.is_some());
+    assert!(ui.app.settings.shortcuts.show.is_none());
+    ui.press(Key::Escape);
+    assert!(ui.app.settings.recording.is_none());
+    assert_eq!(ui.app.view, View::Settings);
+    ui.app.settings.recording = Some(settings::Slot::Translate);
+    // egui on Windows emits individual modifier key-down events before U,
+    // sometimes in separate frames. They must not finish the recording.
+    for (key, modifiers) in [
+        (Key::ControlLeft, egui::Modifiers::CTRL),
+        (
+            Key::ShiftRight,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        ),
+    ] {
+        ui.frame(vec![Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        assert!(ui.app.settings.recording.is_some());
+        assert!(ui.app.settings.error.is_none());
+    }
+    let mut chord = keystroke(Key::U);
+    for event in &mut chord {
+        if let Event::Key { modifiers, .. } = event {
+            *modifiers = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        }
+    }
+    ui.frame(chord.into());
+    assert!(ui.app.settings.recording.is_none());
+    assert_eq!(
+        hotkeys::parse(ui.app.settings.shortcuts.translate.as_deref().unwrap()).unwrap(),
+        hotkeys::parse("Ctrl+Shift+U").unwrap()
+    );
+    ui.app.settings.shortcuts.middle_panel = false;
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert!(ui.app.store.shortcuts.translate.is_none());
+    assert_eq!(ui.app.store.shortcuts.middle_delay(), Some(500));
+}
+
+#[test]
+fn currently_registered_keys_can_be_recorded_without_toggling_the_launcher() {
+    let mut ui = Launcher::new();
+    let key = hotkeys::parse("Alt+Space").unwrap();
+    ui.app.hotkeys.active.show = Some(key);
+    ui.app.open_settings(&ui.ctx);
+    ui.app.settings.recording = Some(settings::Slot::Translate);
+    ui.app
+        .sender
+        .send(Signal::Hotkey(key.id(), ui.app.hwnd))
+        .unwrap();
+    ui.app.handle_signals(&ui.ctx);
+    assert!(ui.app.visible);
+    assert_eq!(ui.app.view, View::Settings);
+    assert_eq!(ui.app.settings.shortcuts.translate, Some(key.to_string()));
+    assert!(ui.app.settings.recording.is_none());
+}
+
+#[test]
+fn local_apps_shows_only_the_heading_and_removable_entries() {
+    let mut ui = Launcher::new();
+    let path = PathBuf::from(r"C:\Apps\Viewer.exe");
+    ui.app.store.app_files.push(path.clone());
+    ui.app.open_settings(&ui.ctx);
+    ui.frame(vec![]);
+    let mut frame = eframe::Frame::_new_kittest();
+    let output = ui.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(WIDTH, 600.))),
+            ..Default::default()
+        },
+        |root| eframe::App::ui(&mut ui.app, root, &mut frame),
+    );
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for label in [
+        "本地应用",
+        "应用",
+        path.to_str().unwrap(),
+        "移除",
+        "开机启动",
+    ] {
+        assert!(labels.contains(&label), "missing {label}: {labels:?}");
+    }
+    for label in ["可直接拖入", "固定窗口", "粘贴文件夹路径", "添加", "浏览"] {
+        assert!(
+            !labels.iter().any(|s| s.contains(label)),
+            "unexpected {label}"
+        );
+    }
+    output.drop_without_applying_deltas();
+    ui.click(700., 329.);
+    assert!(ui.app.settings.app_files.is_empty());
+    ui.press(Key::Escape);
+    assert_eq!(ui.app.store.app_files, [path]);
+}
+
+#[test]
+fn startup_toggle_is_a_draft_until_saved() {
+    let mut ui = Launcher::new();
+    ui.click(700., 32.);
+    assert!(!ui.app.settings.modified(&ui.app.store));
+    ui.click(716., ui.app.last_height - 90.);
+    assert!(ui.app.settings.modified(&ui.app.store));
+    ui.click(74., ui.app.last_height - 30.); // Resetting keys leaves startup alone.
+    assert!(ui.app.settings.modified(&ui.app.store));
+    ui.press(Key::Escape);
+    ui.click(700., 32.);
+    assert!(!ui.app.settings.modified(&ui.app.store));
+}
+
+#[test]
+fn startup_save_and_rollback_in_isolated_profile() {
+    use crate::platform::startup;
+    use std::{env, fs};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+    const PROFILE: &str = "RTOOLS_STARTUP_TEST_PROFILE";
+    let Some(profile) = env::var_os(PROFILE) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interaction_tests::startup_save_and_rollback_in_isolated_profile",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("APPDATA", tmp.path())
+            .spawn()
+            .unwrap();
+        let key = platform::wide(&format!(r"Software\rtools-test-{}", child.id()));
+        let result = child.wait_with_output().unwrap();
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
+        assert!(result.status.success());
+        return;
+    };
+    assert_eq!(env::var_os("APPDATA"), Some(profile));
+    let mut ui = Launcher::new();
+    ui.click(700., 32.);
+    let y = ui.app.last_height;
+    assert!(!ui.app.settings.startup);
+    ui.click(716., y - 90.);
+    assert!(ui.app.settings.startup);
+    assert!(!startup::enabled().unwrap());
+    let block = store::directory().unwrap().join("state.json.tmp");
+    fs::create_dir_all(&block).unwrap();
+    ui.click(684., y - 30.);
+    assert!(ui.app.settings.error.is_some());
+    assert!(!startup::enabled().unwrap());
+    fs::remove_dir(&block).unwrap();
+    ui.click(684., y - 30.);
+    ui.assert_input("");
+    assert!(startup::enabled().unwrap());
+    ui.click(700., 32.);
+    assert!(ui.app.settings.startup);
+    ui.click(716., y - 90.);
+    ui.click(684., y - 30.);
+    ui.assert_input("");
+    assert!(!startup::enabled().unwrap());
+}
+
+#[test]
+fn badge_switches_folder_removal_and_cancel_are_clickable() {
+    let mut ui = Launcher::new();
+    ui.click(700., 32.);
+    assert_eq!(ui.app.view, View::Settings);
+    ui.click(565., 119.);
+    assert!(ui.app.settings.recording.is_some());
+    ui.press(Key::F8);
+    assert_eq!(ui.app.settings.shortcuts.show.as_deref(), Some("F8"));
+    ui.click(716., 163.);
+    assert!(!ui.app.settings.shortcuts.keyboard_translation);
+    ui.click(550., 233.);
+    let chosen = ui.app.settings.shortcuts.hold_ms;
+    assert!(chosen > 500 && chosen <= 1500, "{chosen}");
+    ui.click(716., 233.);
+    assert_eq!(ui.app.settings.shortcuts.middle_delay(), None);
+    ui.click(450., 233.);
+    assert_eq!(ui.app.settings.shortcuts.hold_ms, chosen);
+    let height = ui.app.last_height;
+    ui.focus_frame(true, dropped(&[std::env::temp_dir()]));
+    ui.frame(vec![]);
+    assert!(ui.app.last_height > height);
+    ui.click(700., 329.);
+    assert!(ui.app.settings.dirs.is_empty());
+    ui.click(574., height - 30.);
+    ui.assert_input("");
+    assert_eq!(ui.app.store.shortcuts, store::Shortcuts::default());
+    assert!(ui.app.store.app_dirs.is_empty());
+}
+
+#[test]
+#[ignore = "isolated temporary profile with reserved test hotkeys and a test-only script"]
+fn live_save_settings_and_index_a_custom_folder() {
+    use std::{env, fs};
+    const PROFILE: &str = "RTOOLS_TEST_SETTINGS_ROOT";
+    let Some(root) = env::var_os(PROFILE) else {
+        let temp = env::temp_dir().join(format!("rtools-profile-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let result = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "interaction_tests::live_save_settings_and_index_a_custom_folder",
+                "--nocapture",
+            ])
+            .env(PROFILE, &temp)
+            .env("APPDATA", &temp)
+            .status()
+            .unwrap();
+        assert!(result.success());
+        assert!(temp.join("rtools/state.json").is_file());
+        fs::remove_dir_all(&temp).unwrap();
+        return;
+    };
+    assert_eq!(env::var_os("APPDATA").as_ref(), Some(&root));
+    let folder = PathBuf::from(root).join("快捷工具");
+    fs::create_dir(&folder).unwrap();
+    let script = folder.join("本地验证7726.Bat");
+    fs::write(&script, "@rem Test only, do not execute").unwrap();
+    let mut ui = Launcher::new();
+    let (tx, rx) = mpsc::channel();
+    ui.app.middle = Some(tx);
+    ui.app.store.shortcuts.show = Some("ctrl+alt+shift+f18".into());
+    ui.app.store.shortcuts.translate = Some("ctrl+alt+shift+f19".into());
+    ui.app.hotkeys = hotkeys::Hotkeys::start(&ui.app.store.shortcuts);
+    ui.app.update_labels();
+    ui.type_text("settings");
+    ui.press(Key::Enter);
+    ui.click(560., 119.);
+    let chord = keystroke(Key::F20).map(|mut event| {
+        if let Event::Key { modifiers, .. } = &mut event {
+            *modifiers = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        }
+        event
+    });
+    ui.frame(chord.into());
+    ui.click(716., 163.);
+    ui.click(550., 233.);
+    let hold = ui.app.settings.shortcuts.hold_ms;
+    ui.focus_frame(true, dropped(std::slice::from_ref(&folder)));
+    ui.frame(vec![]);
+    assert_eq!(ui.app.settings.dirs, std::slice::from_ref(&folder));
+    ui.click(685., ui.app.last_height - 30.);
+    ui.assert_input("");
+    assert_eq!(ui.app.show_label, "Ctrl+Alt+Shift+F20");
+    assert!(ui.app.hotkeys.active.translate.is_none());
+    assert_eq!(ui.app.translate_label, "未启用");
+    assert_eq!(rx.try_recv().unwrap(), Some(hold));
+    let saved = store::Store::load();
+    assert_eq!(saved.app_dirs, [folder]);
+    assert_eq!(saved.shortcuts, ui.app.store.shortcuts);
+    assert_eq!(saved.usage["wx.lnk"], 12);
+    ui.type_text("bdyz7726.bat");
+    let start = Instant::now();
+    while ui.app.index_rx.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        ui.app.poll_workers(&ui.ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        ui.app.items[0].action,
+        Action::Launch(script.to_string_lossy().into_owned())
+    );
+    assert_eq!(ui.app.items[0].kind, Kind::App);
+    assert!(ui.app.everything.get().is_none());
+}
+
+#[test]
+fn fast_typing_after_enter_operates_on_the_next_input() {
+    let mut ui = Launcher::new();
+    let [down, up] = keystroke(Key::Enter);
+    ui.frame(vec![
+        Event::Text("12+8".into()),
+        down,
+        up,
+        Event::Text("*5".into()),
+    ]);
+    ui.frame(vec![]);
+    ui.assert_input("20*5");
+    assert_eq!(ui.app.items[0].title, "100");
+    ui.press(Key::Escape);
+    let [down, up] = keystroke(Key::Enter);
+    ui.frame(vec![
+        Event::Text("find".into()),
+        down,
+        up,
+        Event::Paste("report".into()),
+    ]);
+    ui.frame(vec![]);
+    ui.assert_input("report");
+    assert_eq!(ui.app.view, View::Files);
+    assert!(matches!(&ui.app.files, Files::Waiting { text, .. } if text == "report"));
+}
+
+#[test]
+fn typing_a_new_expression_resets_the_selection_before_enter() {
+    let mut ui = Launcher::new();
+    ui.type_text("2");
+    ui.app.index = Some(Index::new(vec![
+        search::Entry::new("工具 2026".into(), "tools.lnk".into()),
+        search::Entry::new("编辑 2".into(), "edit.lnk".into()),
+    ]));
+    ui.app.refresh();
+    ui.press(Key::ArrowDown);
+    assert_eq!(ui.app.selected, 1);
+    let [down, up] = keystroke(Key::Enter);
+    ui.frame(vec![Event::Text("+3".into()), down, up]);
+    ui.frame(vec![]);
+    ui.assert_input("5");
+}
+
+#[test]
+fn home_is_one_bar_and_normal_typing_only_searches_apps() {
+    let mut ui = Launcher::new();
+    assert_eq!(ui.app.last_height, INPUT_H);
+    assert!(ui.app.items.is_empty());
+    ui.type_text("wx");
+    assert!(matches!(ui.app.files, Files::Idle));
+    assert!(ui.app.everything.get().is_none());
+    assert_eq!(ui.app.items.len(), 1);
+    assert_eq!(ui.app.items[0].title, "微信");
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert_eq!(ui.app.last_height, INPUT_H);
+    ui.type_text("no such app");
+    assert!(ui.app.items.is_empty());
+    assert!(matches!(ui.app.files, Files::Idle));
+    ui.app.poll_workers(&ui.ctx);
+    assert!(ui.app.everything.get().is_none());
+}
+
+#[test]
+fn find_requires_enter_and_escape_returns_to_apps() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.assert_input("find");
+    assert!(matches!(ui.app.files, Files::Idle));
+    assert_eq!(ui.app.items[0].kind, Kind::Command);
+    ui.press(Key::Enter);
+    ui.assert_input("");
+    assert!(ui.app.items.is_empty());
+    assert_eq!(ui.app.view, View::Files);
+    assert!(
+        ui.app.last_height > INPUT_H,
+        "filters are visible before typing"
+    );
+    assert!(ui.app.everything.get().is_none());
+    ui.type_text("2+2");
+    assert!(ui.app.items.is_empty());
+    assert!(matches!(&ui.app.files, Files::Waiting {text,..} if text == "2+2"));
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert!(matches!(ui.app.files, Files::Idle));
+    assert_eq!(ui.app.view, View::Apps);
+    ui.type_text("wx");
+    assert_eq!(ui.app.items[0].kind, Kind::App);
+}
+
+#[test]
+fn file_controls_invalidate_old_hits_and_keep_the_query_focused() {
+    use everything::Sort;
+    use files::Category;
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.click(82., 86.); // EXE before entering any text
+    assert_eq!(ui.app.file_options.category, Category::Exe);
+    ui.assert_input("");
+    ui.type_text("example");
+    ui.app.files = Files::Ready(vec![everything::Hit {
+        name: "example.exe".into(),
+        ..Default::default()
+    }]);
+    ui.app.refresh();
+    ui.click(170., 86.); // images
+    assert_eq!(ui.app.file_options.category, Category::Image);
+    assert!(ui.app.items.is_empty());
+    assert!(ui.app.files.pending());
+    let (tx, rx) = mpsc::channel();
+    ui.app.files = Files::Loading {
+        rx,
+        rank_by: Some("example".into()),
+    };
+    for (x, sort, desc) in [
+        (570., Sort::Size, true),
+        (570., Sort::Size, false),
+        (631., Sort::Created, true),
+        (705., Sort::Modified, true),
+        (510., Sort::Name, false),
+        (460., Sort::Relevance, false),
+    ] {
+        ui.click(x, 86.);
+        assert!(ui.app.files.pending());
+        assert_eq!(ui.app.file_options.sort, sort);
+        assert_eq!(ui.app.file_options.descending, desc);
+        assert_eq!(ui.app.file_options.category, Category::Image);
+        ui.assert_input("example");
+    }
+    assert!(tx.send(Ok(vec![])).is_err());
+    ui.press(Key::Escape);
+    assert_eq!(ui.app.file_options, Default::default());
+    assert_eq!(ui.app.last_height, INPUT_H);
+}
+
+#[test]
+fn sorting_holds_window_height_while_previous_items_are_no_longer_actionable() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("image");
+    ui.app.files = Files::Ready(
+        (0..16)
+            .map(|i| everything::Hit {
+                name: format!("image{i}.png"),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    ui.app.refresh();
+    ui.frame(vec![]);
+    let height = ui.app.last_height;
+    ui.click(570., 86.);
+    assert!(ui.app.files.pending() && ui.app.items.is_empty());
+    assert_eq!(ui.app.last_height, height);
+    ui.press(Key::Enter);
+    ui.assert_input("image");
+    ui.app.files = Files::Ready(vec![]);
+    ui.frame(vec![]);
+    assert!(ui.app.last_height < height);
+}
+
+#[test]
+fn local_app_drops_reject_duplicates_and_cancel_discards_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("本地 工具.cmd");
+    std::fs::write(&app, "").unwrap();
+    let mut ui = Launcher::new();
+    ui.app.open_settings(&ui.ctx);
+    ui.frame(vec![]);
+    ui.focus_frame(true, dropped(std::slice::from_ref(&app)));
+    assert_eq!(ui.app.settings.app_files, std::slice::from_ref(&app));
+    assert!(ui.app.settings.dirs.is_empty());
+    ui.focus_frame(true, dropped(std::slice::from_ref(&app)));
+    assert_eq!(ui.app.settings.app_files.len(), 1);
+    assert!(ui.app.settings.error.is_some());
+    ui.focus_frame(true, dropped(&[root.path().to_owned()]));
+    assert_eq!(ui.app.settings.dirs, [root.path()]);
+    assert!(ui.app.settings.error.is_none());
+    ui.press(Key::Escape);
+    assert!(ui.app.store.app_files.is_empty() && ui.app.store.app_dirs.is_empty());
+}
+
+#[test]
+fn blur_then_hotkey_restores_file_search_without_retyping() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("my report");
+    ui.click(123., 86.);
+    ui.click(631., 86.);
+    ui.app.files = Files::Ready(
+        ["my report.pdf", "my report.doc"]
+            .map(|name| everything::Hit {
+                name: name.into(),
+                ..Default::default()
+            })
+            .into(),
+    );
+    ui.app.refresh();
+    ui.press(Key::ArrowDown);
+    ui.focus_frame(true, Default::default());
+    ui.focus_frame(false, Default::default());
+    assert!(!ui.app.visible);
+    let key = hotkeys::parse("Alt+Space").unwrap();
+    ui.app.hotkeys.active.show = Some(key);
+    ui.app.sender.send(Signal::Hotkey(key.id(), 123)).unwrap();
+    ui.focus_frame(false, Default::default());
+    ui.focus_frame(true, Default::default());
+    assert_eq!(ui.app.view, View::Files);
+    ui.assert_input("my report");
+    assert!(matches!(&ui.app.files, Files::Ready(_)));
+    assert_eq!(ui.app.selected, 1);
+    assert_eq!(ui.app.file_options.category, files::Category::Document);
+    assert_eq!(ui.app.file_options.sort, everything::Sort::Created);
+    assert!(ui.app.file_options.descending);
+    ui.app
+        .sender
+        .send(Signal::Hotkey(key.id(), ui.app.hwnd))
+        .unwrap();
+    ui.focus_frame(false, Default::default());
+    assert!(!ui.app.visible);
+    ui.app.sender.send(Signal::Activate).unwrap();
+    ui.focus_frame(true, Default::default());
+    ui.assert_input("");
+    assert_eq!(ui.app.view, View::Apps);
+    assert!(ui.app.items.is_empty());
+}
+
+#[test]
+fn activation_restores_unsaved_settings_but_not_key_recording_or_expired_content() {
+    let mut ui = Launcher::new();
+    ui.app.open_settings(&ui.ctx);
+    ui.app.settings.shortcuts.hold_ms = 900;
+    ui.app.settings.recording = Some(settings::Slot::Translate);
+    ui.focus_frame(true, Default::default());
+    ui.focus_frame(false, Default::default());
+    assert!(!ui.app.visible);
+    assert!(ui.app.settings.recording.is_none());
+    assert!(
+        ui.app
+            .resume_until
+            .unwrap()
+            .saturating_duration_since(Instant::now())
+            <= Duration::from_secs(30)
+    );
+    ui.app.sender.send(Signal::Activate).unwrap();
+    ui.focus_frame(true, Default::default());
+    assert_eq!(ui.app.view, View::Settings);
+    assert_eq!(ui.app.settings.shortcuts.hold_ms, 900);
+    assert_eq!(ui.app.store.shortcuts.hold_ms, 500);
+    ui.focus_frame(false, Default::default());
+    ui.app.resume_until = Some(Instant::now());
+    ui.app.sender.send(Signal::Activate).unwrap();
+    ui.focus_frame(true, Default::default());
+    assert_eq!(ui.app.view, View::Apps);
+    assert_eq!(ui.app.settings.shortcuts.hold_ms, 500);
+    ui.assert_input("");
+}
+
+#[test]
+fn blurred_result_is_still_editable_and_expiration_discards_unseen_content() {
+    let mut ui = Launcher::new();
+    ui.type_text("12+8");
+    ui.press(Key::Enter);
+    ui.focus_frame(true, Default::default());
+    ui.focus_frame(false, Default::default());
+    assert!(!ui.app.visible);
+    ui.app.sender.send(Signal::Activate).unwrap();
+    ui.focus_frame(true, Default::default());
+    ui.assert_input("20");
+    assert_eq!(ui.app.view, View::Result(Kind::Calc));
+    ui.type_text("*2");
+    ui.press(Key::Enter);
+    ui.assert_input("40");
+    ui.focus_frame(false, Default::default());
+    ui.app.resume_until = Some(Instant::now());
+    ui.focus_frame(false, Default::default());
+    assert!(!ui.app.visible);
+    assert_eq!(ui.app.query, "");
+    assert_eq!(ui.app.view, View::Apps);
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        panic!("should not read app contents")
+    }
+}
+
+fn dropped(paths: &[PathBuf]) -> egui::RawInput {
+    egui::RawInput {
+        dropped_files: paths
+            .iter()
+            .map(|path| Arc::new(Dropped(path.clone())) as egui::DroppedFileHandle)
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn external_mouse_down_keeps_target_before_hover_and_cancel_still_hides() {
+    let mut ui = Launcher::new();
+    ui.type_text("wx");
+    ui.app.had_focus = true;
+    ui.app.on_focus_lost(&ui.ctx, true);
+    assert!(ui.app.visible);
+    ui.app.on_focus_lost(&ui.ctx, false); // release precedes the OLE drop message
+    assert!(ui.app.visible);
+    ui.app.drop_grace = Some(Instant::now());
+    ui.app.on_focus_lost(&ui.ctx, false);
+    assert!(!ui.app.visible);
+    ui.app.sender.send(Signal::Activate).unwrap();
+    ui.focus_frame(true, Default::default());
+    ui.assert_input("wx");
+    ui.app.open_settings(&ui.ctx);
+    ui.frame(vec![]);
+    ui.click(690., 295.); // The heading no longer pins the window.
+    ui.focus_frame(false, Default::default());
+    assert!(!ui.app.visible);
+}
+
+#[test]
+fn home_and_settings_drops_save_in_isolated_profile_without_executing() {
+    use std::{env, fs};
+    const PROFILE: &str = "RTOOLS_TEST_DROP_PROFILE";
+    let Some(root) = env::var_os(PROFILE) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "interaction_tests::home_and_settings_drops_save_in_isolated_profile_without_executing", "--nocapture"])
+            .env(PROFILE, tmp.path())
+            .env("APPDATA", tmp.path())
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(tmp.path().join("rtools/state.json").is_file());
+        return;
+    };
+    assert_eq!(env::var_os("APPDATA").as_ref(), Some(&root));
+    let root = PathBuf::from(root);
+    let files = [
+        "便携验证7726.BAT",
+        "单独 应用.exe",
+        "工具快捷方式.lnk",
+        "无关文件.txt",
+        "不要执行.cmd",
+    ]
+    .map(|name| root.join(name));
+    for f in &files {
+        fs::write(f, "@echo sentinel>ran.txt").unwrap();
+    }
+    let mut ui = Launcher::new();
+    ui.app
+        .store
+        .enabled_plugins
+        .insert("test".into(), "approved".into());
+    ui.app.store.save().unwrap();
+    ui.type_text("bxyz7726.bat");
+    assert!(ui.app.items.is_empty());
+    ui.focus_frame(true, Default::default());
+    // Failed persistence must leave the running index and profile intact.
+    fs::create_dir(root.join("rtools/state.json.tmp")).unwrap();
+    ui.focus_frame(false, dropped(&files[..1]));
+    assert!(ui.app.store.app_files.is_empty());
+    assert!(ui.app.items.is_empty());
+    assert!(ui.app.notice.as_ref().unwrap().0.contains("无法写入"));
+    fs::remove_dir(root.join("rtools/state.json.tmp")).unwrap();
+    ui.focus_frame(true, Default::default());
+    ui.focus_frame(false, dropped(&files[..4]));
+    assert_eq!(ui.app.store.app_files, files[..3]);
+    assert_eq!(
+        ui.app.items[0].action,
+        Action::Launch(files[0].to_str().unwrap().into())
+    );
+    assert!(ui.app.index_rx.is_none());
+    let saved = store::Store::load();
+    assert_eq!(saved.app_files, files[..3]);
+    assert!(saved.app_dirs.is_empty());
+    assert_eq!(saved.usage["wx.lnk"], 12);
+    assert_eq!(saved.enabled_plugins["test"], "approved");
+    // A subsequent background scan must not overwrite the explicit list.
+    let (tx, rx) = mpsc::channel();
+    ui.app.index_rx = Some(rx);
+    tx.send(Index::new(vec![])).unwrap();
+    drop(tx);
+    ui.app.poll_workers(&ui.ctx);
+    assert_eq!(ui.app.items.len(), 1);
+    ui.focus_frame(
+        false,
+        dropped(&[
+            files[0].clone(),
+            PathBuf::from(files[1].to_str().unwrap().to_uppercase()),
+        ]),
+    );
+    assert_eq!(ui.app.store.app_files.len(), 3);
+    ui.app.open_settings(&ui.ctx);
+    ui.focus_frame(true, Default::default());
+    ui.focus_frame(false, dropped(&files[4..]));
+    assert_eq!(ui.app.settings.app_files.len(), 4);
+    assert_eq!(store::Store::load().app_files.len(), 3);
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert_eq!(ui.app.store.app_files.len(), 3);
+    ui.app.open_settings(&ui.ctx);
+    ui.focus_frame(true, Default::default());
+    ui.focus_frame(false, dropped(&files[4..]));
+    ui.focus_frame(true, Default::default());
+    ui.click(685., ui.app.last_height - 30.);
+    assert_eq!(store::Store::load().app_files.len(), 4);
+    ui.assert_input("");
+    ui.type_text("不要执行.cmd");
+    assert_eq!(ui.app.items.len(), 1);
+    assert!(!root.join("ran.txt").exists());
+    ui.app.open_settings(&ui.ctx);
+    ui.frame(vec![]);
+    ui.click(700., 329.);
+    ui.click(685., ui.app.last_height - 30.);
+    assert_eq!(store::Store::load().app_files.len(), 3);
+    assert!(files.iter().all(|p| p.is_file()));
+}
+
+#[test]
+fn settings_survives_external_file_drag_and_stages_the_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("便携工具.exe");
+    std::fs::write(&app, "").unwrap();
+    let mut ui = Launcher::new();
+    ui.click(700., 32.);
+    ui.focus_frame(true, Default::default());
+    let hover = egui::RawInput {
+        hovered_files: vec![egui::HoveredFile {
+            path: Some(app.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    ui.focus_frame(false, hover);
+    assert!(
+        ui.app.visible,
+        "must stay visible while a file is being dragged"
+    );
+    let drop = dropped(std::slice::from_ref(&app));
+    ui.focus_frame(false, drop);
+    ui.focus_frame(true, Default::default());
+    assert!(ui.app.visible);
+    assert_eq!(ui.app.view, View::Settings);
+    assert!(ui.app.settings.modified(&ui.app.store));
+    assert!(
+        ui.app.settings.dirs.is_empty(),
+        "don't scan the entire parent directory"
+    );
+    ui.click(700., 329.);
+    assert!(!ui.app.settings.modified(&ui.app.store));
+    assert!(app.is_file());
+}
+
+fn plain_space() -> Vec<Event> {
+    let [down, up] = keystroke(Key::Space);
+    vec![down, Event::Text(" ".into()), up]
+}
+
+#[test]
+fn spaces_in_commands_paths_calculations_files_and_ime_are_not_launches() {
+    let mut ui = Launcher::new();
+    ui.app.index = Some(Index::new(
+        ["fy", "tr", "翻译", "bd", "gg", "2", "wx"]
+            .into_iter()
+            .map(|s| search::Entry::new(s.into(), format!("{s}.lnk")))
+            .collect(),
+    ));
+    for text in [
+        "fy",
+        "tr",
+        "翻译",
+        "bd",
+        "gg",
+        "2",
+        "2+2",
+        "find",
+        "/upper",
+        "fy hello",
+        "gg test",
+        r"C:\Program",
+    ] {
+        ui.app.set_query(&ui.ctx, View::Apps, text.into());
+        ui.frame(vec![]);
+        ui.frame(plain_space());
+        ui.frame(vec![]);
+        ui.assert_input(&format!("{text} "));
+    }
+    ui.app.set_query(&ui.ctx, View::Files, "test".into());
+    ui.frame(plain_space());
+    ui.assert_input("test ");
+    ui.app.set_query(&ui.ctx, View::Apps, "wx".into());
+    ui.frame(vec![]);
+    let mut chord = plain_space();
+    for e in &mut chord {
+        if let Event::Key { modifiers, .. } = e {
+            *modifiers = egui::Modifiers::SHIFT;
+        }
+    }
+    ui.frame(chord);
+    ui.assert_input("wx ");
+    ui.press(Key::Backspace);
+    ui.frame(vec![Event::Ime(egui::ImeEvent::Preedit {
+        text: "a".into(),
+        active_range_chars: None,
+    })]);
+    ui.press(Key::Space);
+    assert!(ui.app.visible);
+    let mut commit = vec![Event::Ime(egui::ImeEvent::Commit("微信".into()))];
+    commit.extend(plain_space());
+    ui.frame(commit);
+    assert!(ui.app.visible);
+}
+
+#[test]
+#[ignore = "launches only a self-created test fixture"]
+fn live_plain_space_opens_selected_app_but_ignores_pasted_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Test App.exe");
+    let fixture = dir.path().join("fixture.rs");
+    std::fs::write(
+        &fixture,
+        r#"#![windows_subsystem = "windows"]
+        fn main() { std::fs::write("opened.txt", "ok").unwrap(); }"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("rustc")
+            .arg(&fixture)
+            .arg("-o")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut ui = Launcher::new();
+    ui.app.index = Some(Index::new(vec![
+        search::Entry::new(
+            "Test App".into(),
+            dir.path().join("absent.exe").to_string_lossy().into(),
+        ),
+        search::Entry::new("Test App 2".into(), path.to_string_lossy().into()),
+    ]));
+    ui.frame(vec![Event::Paste("Test App".into())]);
+    ui.assert_input("Test App");
+    ui.press(Key::ArrowDown);
+    assert_eq!(ui.app.selected, 1);
+    ui.frame(plain_space());
+    assert!(
+        !ui.app.visible,
+        "Space should trigger the selected launch action"
+    );
+    assert!(ui.app.query.is_empty());
+    let start = Instant::now();
+    while std::fs::read_to_string(dir.path().join("opened.txt"))
+        .ok()
+        .as_deref()
+        != Some("ok")
+        || std::fs::remove_file(&path).is_err()
+    {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn enter_reuses_calculator_result_without_copying_or_losing_focus() {
+    let mut ui = Launcher::new();
+    for (suffix, answer) in [
+        ("12+8", "20"),
+        ("*5", "100"),
+        ("-101", "-1"),
+        ("/4", "-0.25"),
+    ] {
+        ui.type_text(suffix);
+        assert_eq!(ui.app.items.len(), 1);
+        assert_eq!(ui.app.items[0].kind, Kind::Calc);
+        assert_eq!(ui.app.items[0].title, answer);
+        assert!(
+            ui.app.last_height < INPUT_H + ROW_H + FOOTER_H,
+            "one result row suffices"
+        );
+        ui.press(Key::Enter);
+        ui.app.refresh(); // A late app index update must not turn 20 into a launch target.
+        ui.assert_input(answer);
+        assert!(ui.app.items.is_empty());
+        assert_eq!(ui.app.last_height, INPUT_H);
+    }
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    ui.type_text("20");
+    assert_eq!(ui.app.items[0].kind, Kind::App);
+}
+
+#[test]
+fn empty_file_mode_and_hiding_do_not_leak_into_next_app_search() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert_eq!(ui.app.view, View::Apps);
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("quit");
+    assert!(ui.app.items.is_empty());
+    let (tx, rx) = mpsc::channel();
+    ui.app.files = Files::Loading {
+        rx,
+        rank_by: Some("quit".into()),
+    };
+    ui.app.hide(&ui.ctx);
+    assert!(!ui.app.visible);
+    assert!(tx.send(Ok(vec![])).is_err());
+    assert_eq!(ui.app.view, View::Apps);
+    assert_eq!(ui.app.query, "");
+    assert!(ui.app.items.is_empty());
+    assert!(matches!(ui.app.files, Files::Idle));
+}
+
+#[test]
+fn invalid_expression_and_repeated_enter_do_not_launch_apps() {
+    let mut ui = Launcher::new();
+    ui.type_text("20/0");
+    assert!(ui.app.items.is_empty());
+    ui.press(Key::Enter);
+    ui.assert_input("20/0");
+    ui.press(Key::Backspace);
+    ui.assert_input("20/");
+    assert_eq!(
+        ui.app.last_height, INPUT_H,
+        "no warning while typing the next operand"
+    );
+    ui.type_text("1");
+    ui.press(Key::Enter);
+    ui.assert_input("20");
+    assert!(ui.app.items.is_empty());
+    ui.press(Key::Enter);
+    ui.assert_input("20");
+    assert!(ui.app.items.is_empty());
+}
+
+#[test]
+fn file_error_can_be_retried_and_results_do_not_survive_escape() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("report");
+    ui.app.files = Files::Failed(everything::UNAVAILABLE);
+    ui.press(Key::Enter);
+    ui.assert_input("report");
+    assert!(matches!(&ui.app.files, Files::Waiting {text,..} if text == "report"));
+    ui.app.files = Files::Ready(vec![everything::Hit {
+        name: "report.txt".into(),
+        path: "C:\\docs".into(),
+        ..Default::default()
+    }]);
+    ui.app.refresh();
+    assert_eq!(ui.app.items[0].kind, Kind::File);
+    ui.press(Key::Escape);
+    ui.assert_input("");
+    assert!(ui.app.items.is_empty());
+    assert!(matches!(ui.app.files, Files::Idle));
+    ui.press(Key::Escape);
+    assert!(!ui.app.visible);
+}
