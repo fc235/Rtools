@@ -28,7 +28,7 @@ const SORT_DATE_RUN_DESCENDING: u32 = 32;
 const FIRST_REPLY: u32 = 0x5254_4f4f;
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 pub type Reply = Result<Vec<Hit>, &'static str>;
-pub const UNAVAILABLE: &str = "未检测到 Everything，请先启动它再搜索文件";
+pub const UNAVAILABLE: &str = "未检测到 Everything，请启动标准版后按回车重试";
 pub const UNRESPONSIVE: &str = "Everything 未响应，请检查它是否正在运行，然后按回车重试";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

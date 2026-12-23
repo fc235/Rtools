@@ -1264,6 +1264,24 @@ impl App {
             FontId::proportional(14.5),
             p.subtext,
         );
+        if self.view == View::Files && matches!(self.files, Files::Failed(everything::UNAVAILABLE))
+        {
+            let download = settings::button(
+                ui,
+                settings::right(r, 22., 158.),
+                "官网下载 Everything",
+                p.chip,
+                p.accent,
+            );
+            if download
+                .on_hover_text("打开 voidtools 中文下载页，请选择 1.4 标准版（非精简版）")
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://www.voidtools.com/zh-cn/downloads/",
+                ));
+            }
+        }
     }
 
     fn draw_search_footer(&self, ui: &mut egui::Ui) {

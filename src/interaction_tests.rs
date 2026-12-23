@@ -1828,6 +1828,45 @@ fn aggregate_setting_cancel_and_empty_home() {
 }
 
 #[test]
+fn find_only_offers_official_download_when_everything_is_missing() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("private report");
+    let download = |ui: &mut Launcher| {
+        rendered_text(ui)
+            .into_iter()
+            .find(|(text, _)| text == "官网下载 Everything")
+    };
+    for state in [
+        Files::Failed(everything::UNRESPONSIVE),
+        Files::Ready(vec![]),
+    ] {
+        ui.app.files = state;
+        assert!(download(&mut ui).is_none());
+    }
+    ui.app.files = Files::Failed(everything::UNAVAILABLE);
+    let (_, pos) = download(&mut ui).expect("missing download button");
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    ui.frame(vec![Event::PointerMoved(pos)]);
+    ui.frame(vec![pointer(true)]);
+    let commands = ui.frame_commands(vec![pointer(false)]);
+    assert!(
+        matches!(commands.as_slice(), [egui::OutputCommand::OpenUrl(link)]
+        if link.url == "https://www.voidtools.com/zh-cn/downloads/")
+    );
+    ui.press(Key::Enter);
+    ui.assert_input("private report");
+    assert!(matches!(ui.app.files, Files::Waiting { .. }));
+    assert!(download(&mut ui).is_none());
+}
+
+#[test]
 fn file_error_can_be_retried_and_results_do_not_survive_escape() {
     let mut ui = Launcher::new();
     ui.type_text("find");
