@@ -1,6 +1,9 @@
-//! Read the selection of the focused control or its containing web document.
+//! Read a live selection first. Recovered text always requires confirmation.
 
 mod clipboard;
+mod recent;
+pub use recent::Recent;
+pub(super) use recent::Tracker;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -8,27 +11,29 @@ use windows::Win32::{
     Foundation::HWND,
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
     UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationSelectionItemPattern,
-        IUIAutomationSelectionPattern, IUIAutomationTextPattern, SupportedTextSelection_None,
-        TreeScope_Children, TreeScope_Descendants, UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId,
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationElementArray,
+        IUIAutomationSelectionItemPattern, IUIAutomationSelectionPattern, IUIAutomationTextPattern,
+        IUIAutomationValuePattern, SupportedTextSelection_None, TreeScope_Children,
+        TreeScope_Descendants, UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
         UIA_PaneControlTypeId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-        UIA_StatusBarControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+        UIA_StatusBarControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
     },
 };
 use windows_sys::Win32::UI::{
-    Controls::EM_GETSEL,
+    Controls::{EM_GETPASSWORDCHAR, EM_GETSEL},
     Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     },
     WindowsAndMessaging::{
-        GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-        GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW,
+        ES_PASSWORD, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
+        SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_COPY, WM_GETTEXTLENGTH,
     },
 };
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Focus {
     window: isize,
     control: isize,
@@ -63,32 +68,20 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Bound capture independently of any individual action's input limit.
 pub const MAX_CHARS: usize = 16 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Trigger {
-    Keyboard,
-    Middle,
+pub enum Selection {
+    Live(String),
+    Preview(String),
+    Item(String),
 }
 
-impl Trigger {
-    fn input(self, text: String) -> Option<String> {
-        match self {
-            Self::Keyboard => clean(&text),
-            Self::Middle => {
-                (!text.trim().is_empty() && text.chars().count() <= MAX_CHARS).then_some(text)
-            }
-        }
-    }
+fn captured_text(text: String) -> Option<String> {
+    (!text.trim().is_empty() && text.chars().count() <= MAX_CHARS).then_some(text)
+}
 
-    fn can_copy(
-        self,
-        has_text_provider: bool,
-        editor_selection: Option<bool>,
-        chat_view: bool,
-    ) -> bool {
-        // Don't send Ctrl+C to arbitrary apps on a middle press. Editors may
-        // copy an entire line and terminals may interrupt a running command.
-        editor_selection.unwrap_or(!has_text_provider && (self == Self::Keyboard || chat_view))
-    }
+// A collapsed text range blocks copying the current line. A native editor
+// can provide more precise evidence than its accessibility provider.
+fn can_copy(has_text_provider: bool, editor_selection: Option<bool>, terminal: bool) -> bool {
+    !terminal && editor_selection.unwrap_or(!has_text_provider)
 }
 
 /// Reserve one operation at hotkey time. Even the queued result owns the guard:
@@ -114,26 +107,37 @@ impl Capture {
         Focus::current().as_ref() == Some(&self.0)
     }
 
-    pub fn read(&self, owner: isize, trigger: Trigger) -> Option<String> {
+    pub fn read(&self, owner: isize, recent: Option<&Recent>) -> Option<Selection> {
         if !self.is_current() {
             return None;
         }
+        let point = recent::cursor();
+        let recovery = recent.map(|r| r.take(self.0));
         let _com = super::shell::init_automation()?;
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let (element, mut selected) = self.focused_selection(&automation)?;
-        if trigger == Trigger::Middle
-            && selected.as_deref().is_none_or(str::is_empty)
-            && let Some(items) = selected_items(&element)
-        {
-            selected = Some(items);
-        }
+        let (element, selected) = self.focused_selection(&automation)?;
+        let (outside_editor, fallback) = if let Some(reply) = recovery {
+            match reply.recv_timeout(Duration::from_secs(1)) {
+                Ok(Some(recent::Recovery::OutsideEditor(result))) => (true, result),
+                Ok(Some(recent::Recovery::Fallback(text))) => (false, Some(text)),
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (false, None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return None,
+            }
+        } else {
+            (false, None)
+        };
         let has_text_provider = selected.is_some();
-        if let Some(text) = selected.filter(|s| !s.is_empty()) {
+        if !outside_editor
+            && let Some(text) = selected
+                .filter(|s| !s.is_empty())
+                .or_else(|| edit_text(&element, self.0))
+        {
             return self
                 .still_focused(&automation, &element)
-                .then(|| trigger.input(text))
-                .flatten();
+                .then(|| captured_text(text))
+                .flatten()
+                .map(Selection::Live);
         }
 
         let start = Instant::now();
@@ -143,44 +147,96 @@ impl Capture {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let element = if trigger == Trigger::Keyboard {
-            self.editor_after_alt(&automation, element)?
+        let element = self.editor_after_alt(&automation, element)?;
+        // Prefer copied text to the name of a focused list item. A child view
+        // may have its own text selection inside the selected row.
+        let selected = if outside_editor {
+            fallback
         } else {
-            element
+            self.copy_selection(owner, &automation, &element, has_text_provider)
+                .and_then(captured_text)
+                .map(Selection::Live)
+                .or(fallback)
         };
-        // A normal collapsed range means no selection, not permission to copy
-        // the current line. Only override it with positive editor evidence.
+        let selected = selected.or_else(|| {
+            let pointed = point.and_then(|p| recent::selection_at(&automation, self.0, p));
+            // Hovering one selected file must not discard the rest of a
+            // multi-selection. Actual text still takes priority over names.
+            if matches!(pointed, Some(Selection::Preview(_))) {
+                return pointed;
+            }
+            selected_items(&element).or(pointed)
+        })?;
+        self.still_focused(&automation, &element)
+            .then_some(selected)
+    }
+
+    fn copy_selection(
+        &self,
+        owner: isize,
+        automation: &IUIAutomation,
+        element: &IUIAutomationElement,
+        has_text_provider: bool,
+    ) -> Option<String> {
+        if self.0.control == 0 || !self.is_current() {
+            return None;
+        }
+        let class = window_class(self.0.control)?;
+        let host = window_class(self.0.window)?;
+        let element_class = unsafe { element.CurrentClassName() }.ok()?.to_string();
+        let terminal = [host.as_str(), &class, &element_class]
+            .into_iter()
+            .any(terminal_class);
         let may_copy = || {
-            let editor_selection = native_selection(self.0.control).or_else(|| {
-                unsafe { element.CurrentClassName() }
-                    .is_ok_and(|s| s == "ScintillaEditView")
-                    .then(|| qt_selection_count(&automation, self.0.window).is_some_and(|n| n > 0))
+            let editor_selection = native_selection(self.0.control, &class).or_else(|| {
+                (element_class == "ScintillaEditView")
+                    .then(|| qt_selection_count(automation, self.0.window).is_some_and(|n| n > 0))
             });
-            let chat_view = trigger == Trigger::Middle
-                && !has_text_provider
-                && editor_selection.is_none()
-                && is_chat_view(&element, self.0.pid);
-            trigger.can_copy(has_text_provider, editor_selection, chat_view)
+            can_copy(has_text_provider, editor_selection, terminal)
         };
-        if self.0.control == 0 || !may_copy() {
+        if !may_copy() {
             return None;
         }
         let previous = clipboard::Snapshot::take(owner as _)?;
         if !may_copy()
-            || !self.still_focused(&automation, &element)
+            || !self.still_focused(automation, element)
             || modifiers_down()
             || !previous.unchanged()
         {
             return None;
         }
+        if edit_class(&class) {
+            // EM_GETSEL confirmed a selection. Address only this control, even
+            // when its application consumes Ctrl+C before dispatching it.
+            let delivered = unsafe {
+                SendMessageTimeoutW(
+                    self.0.control as _,
+                    WM_COPY,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                    150,
+                    std::ptr::null_mut(),
+                )
+            };
+            // A timed-out receiver may still finish copying. Don't send a
+            // second request or abandon a pending clipboard restoration.
+            if delivered == 0 || !previous.unchanged() {
+                return previous.read_and_restore(self.0.pid);
+            }
+            if !self.still_focused(automation, element)
+                || modifiers_down()
+                || !may_copy()
+                || !previous.unchanged()
+            {
+                return None;
+            }
+        }
         if !send_copy() {
             return None;
         }
         // Finish restoring the clipboard even if the user switches away.
-        let text = previous.read_and_restore(self.0.pid)?;
-        self.still_focused(&automation, &element)
-            .then(|| trigger.input(text))
-            .flatten()
+        previous.read_and_restore(self.0.pid)
     }
 
     fn focused_selection(
@@ -198,77 +254,95 @@ impl Capture {
             if !safe_control(&element) {
                 return None;
             }
-            if !is_chromium(&element) {
-                let selected = accessible_selection(&element);
-                return Some((element, selected));
-            }
+            let chromium = is_chromium(&element);
+            let selected = accessible_selection(&element);
             if unsafe { element.CurrentProcessId() }.ok()? != self.0.pid as i32 {
+                if !chromium {
+                    return Some((element, selected));
+                }
                 return None;
             }
-            let selected = accessible_selection(&element);
             let kind = unsafe { element.CurrentControlType() }.ok()?;
-            if kind == UIA_PaneControlTypeId
+            if chromium
+                && kind == UIA_PaneControlTypeId
                 && selected.is_none()
                 && start.elapsed() < Duration::from_millis(200)
             {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            let mut selected = self.chromium_selection(automation, &element, kind, selected)?;
+            let mut selected =
+                document_selection(automation, &element, self.0.pid, kind, selected)?;
             // Electron can expose the document before its selection is ready.
-            // Retry once on the same chat surface, never on a newly focused input.
-            if selected.as_deref().is_none_or(str::is_empty) && is_chat_view(&element, self.0.pid) {
+            // Retry once on the same non-edit surface, regardless of the host app.
+            if chromium
+                && selected.as_deref().is_none_or(str::is_empty)
+                && [
+                    UIA_GroupControlTypeId,
+                    UIA_TextControlTypeId,
+                    UIA_DocumentControlTypeId,
+                    UIA_PaneControlTypeId,
+                ]
+                .contains(&kind)
+            {
                 std::thread::sleep(Duration::from_millis(50));
                 if !self.still_focused(automation, &element) {
                     return None;
                 }
-                selected = self
-                    .chromium_selection(automation, &element, kind, accessible_selection(&element))?
-                    .or(selected);
+                selected = document_selection(
+                    automation,
+                    &element,
+                    self.0.pid,
+                    kind,
+                    accessible_selection(&element),
+                )?
+                .or(selected);
             }
             return Some((element, selected));
         }
     }
+}
 
-    // A focused group can have a collapsed range even when its document owns
-    // a selection. Preserve that empty range if no document provides text so
-    // we don't accidentally authorize a simulated copy. Outer None aborts.
-    fn chromium_selection(
-        &self,
-        automation: &IUIAutomation,
-        focus: &IUIAutomationElement,
-        kind: UIA_CONTROLTYPE_ID,
-        selected: Option<String>,
-    ) -> Option<Option<String>> {
-        if !needs_document(kind, selected.as_deref()) {
-            return Some(selected);
-        }
-        unsafe {
-            let walker = automation.RawViewWalker().ok()?;
-            let mut current = focus.clone();
-            for _ in 0..32 {
-                let Ok(parent) = walker.GetParentElement(&current) else {
-                    break;
-                };
-                current = parent;
-                if current.CurrentProcessId().ok()? != self.0.pid as i32 {
-                    break;
-                }
-                if !safe_control(&current) {
-                    return None;
-                }
-                let kind = current.CurrentControlType().ok()?;
-                if kind == UIA_DocumentControlTypeId {
-                    return Some(accessible_selection(&current).or(selected));
-                }
-                if kind == UIA_EditControlTypeId {
-                    return None;
-                }
-            }
-            Some(selected)
-        }
+// A focused group can have a collapsed range even when its document owns
+// a selection. Preserve that empty range if no document provides text so
+// we don't accidentally authorize a simulated copy. Outer None aborts.
+fn document_selection(
+    automation: &IUIAutomation,
+    focus: &IUIAutomationElement,
+    pid: u32,
+    kind: UIA_CONTROLTYPE_ID,
+    selected: Option<String>,
+) -> Option<Option<String>> {
+    if !needs_document(kind, selected.as_deref()) {
+        return Some(selected);
     }
+    unsafe {
+        let walker = automation.RawViewWalker().ok()?;
+        let mut current = focus.clone();
+        for _ in 0..32 {
+            let Ok(parent) = walker.GetParentElement(&current) else {
+                break;
+            };
+            current = parent;
+            if current.CurrentProcessId().ok()? != pid as i32 {
+                break;
+            }
+            if !safe_control(&current) {
+                return None;
+            }
+            let kind = current.CurrentControlType().ok()?;
+            if kind == UIA_DocumentControlTypeId {
+                return Some(accessible_selection(&current).or(selected));
+            }
+            if kind == UIA_EditControlTypeId {
+                return None;
+            }
+        }
+        Some(selected)
+    }
+}
 
+impl Capture {
     fn still_focused(&self, automation: &IUIAutomation, element: &IUIAutomationElement) -> bool {
         unsafe {
             automation.GetFocusedElement().is_ok_and(|current| {
@@ -336,49 +410,20 @@ fn safe_control(element: &IUIAutomationElement) -> bool {
     unsafe { element.CurrentIsPassword().is_ok_and(|v| !v.as_bool()) }
 }
 
-// Some Electron builds expose only the host pane, even after UIA settles.
-// Limit the keyboard-style fallback to known chat hosts and non-edit controls.
-fn is_chat_view(element: &IUIAutomationElement, pid: u32) -> bool {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
-    };
-    unsafe {
-        if element.CurrentProcessId().ok() != Some(pid as i32) || !is_chromium(element) {
-            return false;
-        }
-        let Ok(kind) = element.CurrentControlType() else {
-            return false;
-        };
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return false;
-        }
-        let mut path = [0; 1024];
-        let mut len = path.len() as u32;
-        let ok =
-            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len);
-        CloseHandle(process);
-        ok != 0 && chat_control(&String::from_utf16_lossy(&path[..len as usize]), kind)
-    }
-}
-
-fn chat_control(path: &str, kind: UIA_CONTROLTYPE_ID) -> bool {
-    let name = std::path::Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    (name.eq_ignore_ascii_case("ChatGPT.exe") || name.eq_ignore_ascii_case("Codex.exe"))
-        && [
-            UIA_GroupControlTypeId,
-            UIA_TextControlTypeId,
-            UIA_DocumentControlTypeId,
-            UIA_PaneControlTypeId,
-        ]
-        .contains(&kind)
+// Ctrl+C can interrupt a command. Check the host and focused control classes
+// rather than the executable running inside the terminal.
+fn terminal_class(class: &str) -> bool {
+    [
+        "ConsoleWindowClass",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "TermControl",
+        "TerminalControl",
+        "VirtualConsoleClass",
+        "VirtualConsoleClassMain",
+        "mintty",
+    ]
+    .iter()
+    .any(|name| class.eq_ignore_ascii_case(name))
 }
 
 fn is_chromium(element: &IUIAutomationElement) -> bool {
@@ -425,9 +470,21 @@ fn accessible_selection(element: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+fn selection_children(
+    container: &IUIAutomationElement,
+) -> Option<(IUIAutomationElementArray, i32)> {
+    unsafe {
+        let pattern: IUIAutomationSelectionPattern =
+            container.GetCurrentPatternAs(UIA_SelectionPatternId).ok()?;
+        let items = pattern.GetCurrentSelection().ok()?;
+        let count = items.Length().ok()?;
+        (1..=64).contains(&count).then_some((items, count))
+    }
+}
+
 /// Lists can focus either the container or a single item in a multi-selection.
 /// Read only the names reported by the selection provider, never the entire list.
-fn selected_items(element: &IUIAutomationElement) -> Option<String> {
+fn selected_items(element: &IUIAutomationElement) -> Option<Selection> {
     unsafe {
         let item = element
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -435,42 +492,63 @@ fn selected_items(element: &IUIAutomationElement) -> Option<String> {
         let container = item
             .as_ref()
             .and_then(|i| i.CurrentSelectionContainer().ok());
-        let pattern: IUIAutomationSelectionPattern = container
-            .as_ref()
-            .unwrap_or(element)
-            .GetCurrentPatternAs(UIA_SelectionPatternId)
-            .ok()?;
-        let items = pattern.GetCurrentSelection().ok()?;
-        let count = items.Length().ok()?;
-        if !(1..=64).contains(&count) {
-            return None;
-        }
+        let (items, count) = selection_children(container.as_ref().unwrap_or(element))?;
+        let pid = element.CurrentProcessId().ok()?;
         let mut names = Vec::new();
         for i in 0..count {
             let selected = items.GetElement(i).ok()?;
-            if !safe_control(&selected) {
+            if !safe_control(&selected) || selected.CurrentProcessId().ok()? != pid {
                 return None;
             }
-            names.push(clean(&selected.CurrentName().ok()?.to_string())?);
+            let name = captured_text(selected.CurrentName().ok()?.to_string())?;
+            if count == 1 {
+                return Some(Selection::Item(name));
+            }
+            names.push(clean(&name)?);
         }
-        Some(names.join("\n"))
+        captured_text(names.join("\n")).map(Selection::Preview)
     }
+}
+
+fn window_class(control: isize) -> Option<String> {
+    let mut class = [0; 128];
+    let n = unsafe { GetClassNameW(control as _, class.as_mut_ptr(), class.len() as i32) };
+    (n > 0).then(|| String::from_utf16_lossy(&class[..n as usize]))
+}
+
+fn edit_class(class: &str) -> bool {
+    [
+        "Edit",
+        "RichEdit",
+        "RichEdit20A",
+        "RichEdit20W",
+        "RICHEDIT50W",
+    ]
+    .iter()
+    .any(|name| class.eq_ignore_ascii_case(name))
 }
 
 /// Query selection bounds without reading a document or passing pointers
 /// between processes. A timeout is not evidence of a selection.
-fn native_selection(control: isize) -> Option<bool> {
+fn native_selection(control: isize, class: &str) -> Option<bool> {
     const SCI_GETSELECTIONEMPTY: u32 = 2650;
-    let mut class = [0; 64];
-    let n = unsafe { GetClassNameW(control as _, class.as_mut_ptr(), class.len() as i32) };
-    let class = String::from_utf16_lossy(&class[..n as usize]);
-    let message = if class.eq_ignore_ascii_case("Edit") {
+    let message = if edit_class(class) {
         EM_GETSEL
     } else if class == "Scintilla" {
         SCI_GETSELECTIONEMPTY
     } else {
         return None;
     };
+    Some(query(control, message).is_some_and(|result| {
+        if message == EM_GETSEL {
+            edit_offsets(result).is_some()
+        } else {
+            result == 0
+        }
+    }))
+}
+
+fn query(control: isize, message: u32) -> Option<usize> {
     let mut result = 0;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -483,18 +561,56 @@ fn native_selection(control: isize) -> Option<bool> {
             &mut result,
         )
     };
-    Some(
-        ok != 0
-            && if message == EM_GETSEL {
-                // Both halves are 0xffff when either offset is too large to pack.
-                result as u16 != (result >> 16) as u16
-            } else {
-                result == 0
-            },
-    )
+    (ok != 0).then_some(result)
 }
 
-/// Notepad--'s Qt ScintillaEditView returns an empty (-1, -1) range even for
+fn edit_offsets(packed: usize) -> Option<std::ops::Range<usize>> {
+    // EM_GETSEL returns -1 for offsets that don't fit in the packed result.
+    let start = packed & 0xffff;
+    let end = (packed >> 16) & 0xffff;
+    (start < end).then_some(start..end)
+}
+
+/// A standard Unicode Edit may expose only ValuePattern. Check an actual
+/// selection first and slice the BSTR by its UTF-16 offsets. Rich Edit uses
+/// different line-break rules, so leave it to TextPattern and WM_COPY.
+fn edit_text(element: &IUIAutomationElement, focus: Focus) -> Option<String> {
+    unsafe {
+        if element.CurrentControlType().ok()? != UIA_EditControlTypeId
+            || element.CurrentProcessId().ok()? != focus.pid as i32
+            || !safe_control(element)
+        {
+            return None;
+        }
+        let hwnd = element.CurrentNativeWindowHandle().ok()?.0;
+        let control = hwnd as isize;
+        if hwnd.is_null()
+            || GetAncestor(hwnd, GA_ROOT) as isize != focus.window
+            || !window_class(control)?.eq_ignore_ascii_case("Edit")
+            || GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD != 0
+            || query(control, EM_GETPASSWORDCHAR)? != 0
+        {
+            return None;
+        }
+        let offsets = edit_offsets(query(control, EM_GETSEL)?)?;
+        let len = query(control, WM_GETTEXTLENGTH)?;
+        if len > u16::MAX as usize || offsets.end > len || offsets.len() > 2 * MAX_CHARS {
+            return None;
+        }
+        let pattern: IUIAutomationValuePattern =
+            element.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+        let value = pattern.CurrentValue().ok()?;
+        if value.len() != len
+            || !safe_control(element)
+            || edit_offsets(query(control, EM_GETSEL)?)? != offsets
+        {
+            return None;
+        }
+        String::from_utf16(value.get(offsets)?).ok()
+    }
+}
+
+/// Qt ScintillaEditView can return an empty (-1, -1) range even for
 /// highlighted text. Its status bar, unlike the text provider, reports the
 /// actual selection count. Never infer a selection from the document or caret.
 fn qt_selection_count(automation: &IUIAutomation, window: isize) -> Option<usize> {
@@ -593,13 +709,22 @@ mod tests {
         std::fs::write(
             &html,
             r#"<!doctype html><meta charset=utf-8>
-            <main tabindex=0><p>Before</p><span>rtools 测试</span><p>After</p></main>
+            <main tabindex=0><p>Before</p><span style="font:32px monospace">rtools 测试</span><p>After</p></main>
             <textarea>unrelated</textarea>
             <script>
+            document.addEventListener('copy', event => event.preventDefault());
             document.querySelector('main').focus();
             const text = document.querySelector('span').firstChild;
             getSelection().setBaseAndExtent(text,0,text,text.length);
             if (String(getSelection()) === 'rtools 测试') document.title='rtools-selection-fixture';
+            setTimeout(() => {
+              getSelection().removeAllRanges();
+              const prefix = document.createRange();
+              prefix.setStart(text, 0);
+              prefix.setEnd(text, 6);
+              const ratio = prefix.getBoundingClientRect().width / text.parentElement.getBoundingClientRect().width;
+              document.title='rtools-selection-fixture-cleared-' + Math.round(ratio * 1000);
+            }, 1800);
             </script>"#,
         )
         .unwrap();
@@ -612,6 +737,9 @@ mod tests {
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
+                "--force-renderer-accessibility=complete",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
             ])
             .arg(format!(
                 "--app=file:///{}",
@@ -672,10 +800,19 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(40));
         };
-        // No owner window: neither trigger can use the clipboard to pass this test.
-        let read = |trigger| Capture::begin(focus.window)?.read(0, trigger);
-        let middle = read(Trigger::Middle);
-        let keyboard = read(Trigger::Keyboard);
+
+        crate::platform::window::force_foreground(focus.window as _);
+        // No clipboard owner, so this must come from the accessibility tree.
+        let start = Instant::now();
+        let selected = loop {
+            let value = Capture::begin(focus.window).and_then(|c| c.read(0, None));
+            if value.is_some() || start.elapsed() > Duration::from_millis(850) {
+                break value;
+            }
+            crate::platform::window::force_foreground(focus.window as _);
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        let recovery = recent::tests::check_browser_drag(focus);
         unsafe { PostMessageW(focus.window as _, WM_CLOSE, 0, 0) };
         let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
@@ -686,8 +823,8 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        assert_eq!(middle.as_deref(), Some("rtools 测试"));
-        assert_eq!(keyboard, middle);
+        assert_eq!(recovery, Ok(()));
+        assert!(matches!(selected, Some(Selection::Live(s)) if s == "rtools 测试"));
     }
 
     #[test]
@@ -708,29 +845,27 @@ mod tests {
     }
 
     #[test]
-    fn mouse_needs_positive_selection_evidence_before_copying_from_unknown_controls() {
-        // A middle press can also mean pan or auto-scroll. Some code editors
-        // copy an entire unselected line; a terminal may interrupt a command.
-        assert!(!Trigger::Middle.can_copy(false, None, false));
-        assert!(Trigger::Keyboard.can_copy(false, None, false));
-        for trigger in [Trigger::Middle, Trigger::Keyboard] {
-            assert!(!trigger.can_copy(true, None, false));
-            assert!(!trigger.can_copy(false, Some(false), false));
-            assert!(trigger.can_copy(true, Some(true), false));
-            assert!(trigger.can_copy(false, Some(true), false));
+    fn copy_fallback_is_global_but_respects_empty_selections() {
+        assert!(can_copy(false, None, false));
+        assert!(!can_copy(true, None, false));
+        for provider in [false, true] {
+            assert!(!can_copy(provider, Some(false), false));
+            assert!(can_copy(provider, Some(true), false));
         }
     }
 
     #[test]
-    fn middle_uses_keyboard_fallback_only_for_chat_surfaces_without_a_provider() {
-        assert!(chat_control(r"C:\app\ChatGPT.exe", UIA_PaneControlTypeId));
-        assert!(chat_control("codex.exe", UIA_GroupControlTypeId));
-        assert!(!chat_control("Codex.exe", UIA_EditControlTypeId));
-        assert!(!chat_control("Code.exe", UIA_PaneControlTypeId));
-        assert!(!chat_control("OtherChatGPT.exe", UIA_GroupControlTypeId));
-        assert!(Trigger::Middle.can_copy(false, None, true));
-        assert!(!Trigger::Middle.can_copy(true, None, true));
-        assert!(!Trigger::Middle.can_copy(false, Some(false), true));
+    fn terminal_controls_never_receive_a_copy_chord() {
+        for class in [
+            "ConsoleWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "TermControl",
+        ] {
+            assert!(terminal_class(class));
+            assert!(!can_copy(false, None, terminal_class(class)));
+            assert!(!can_copy(true, Some(true), terminal_class(class)));
+        }
+        assert!(!terminal_class("CustomView"));
     }
 
     #[test]
@@ -746,9 +881,9 @@ mod tests {
     #[test]
     fn selection_keeps_plugin_input_intact_or_declines_an_oversize_value() {
         let text = "  line one\n  line two  ";
-        assert_eq!(Trigger::Middle.input(text.into()).as_deref(), Some(text));
-        assert_eq!(Trigger::Middle.input("x".repeat(MAX_CHARS + 1)), None);
-        assert_eq!(Trigger::Keyboard.input(text.into()), clean(text));
+        assert_eq!(captured_text(text.into()).as_deref(), Some(text));
+        assert_eq!(captured_text("x".repeat(MAX_CHARS + 1)), None);
+        assert_eq!(captured_text("  \n".into()), None);
     }
 
     #[test]

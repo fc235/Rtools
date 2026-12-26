@@ -1,4 +1,5 @@
-//! Observe only the middle button. Never hook or suppress mouse input.
+//! Sample button state without hooking or suppressing mouse input.
+use super::selection::{Recent, Tracker};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -99,41 +100,57 @@ impl Gesture {
     }
 }
 
-/// The thread blocks completely while disabled and exits with the app's sender.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub delay: Option<u32>,
+    pub translate: bool,
+}
+
+/// The thread sleeps when both selection actions are disabled.
 pub fn listen(
-    initial: Option<u32>,
+    initial: Config,
+    recent: Recent,
     fire: impl Fn(isize) + Send + 'static,
-) -> mpsc::Sender<Option<u32>> {
-    listen_with(initial, Gesture::button, fire)
+) -> mpsc::Sender<Config> {
+    listen_with(initial, Some(Tracker::new(recent)), Gesture::button, fire)
 }
 
 fn listen_with(
-    initial: Option<u32>,
+    initial: Config,
+    mut tracker: Option<Tracker>,
     button: impl Fn(&Gesture) -> Option<(isize, i32, i32)> + Send + 'static,
     fire: impl Fn(isize) + Send + 'static,
-) -> mpsc::Sender<Option<u32>> {
+) -> mpsc::Sender<Config> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut config = initial;
         let mut gesture = Gesture::ReleasedOnly;
         loop {
-            let Some(ms) = config else {
+            if config.delay.is_none() && !config.translate {
                 let Ok(new) = rx.recv() else { break };
                 config = new;
                 continue;
-            };
+            }
             match rx.recv_timeout(Duration::from_millis(16)) {
                 Ok(new) => {
+                    if let Some(t) = &mut tracker {
+                        t.reset();
+                    }
                     config = new;
                     gesture = Gesture::ReleasedOnly;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(window) = gesture.sample(
-                        Instant::now(),
-                        Duration::from_millis(ms as u64),
-                        button(&gesture),
-                    ) {
+                    if let Some(t) = &mut tracker {
+                        t.sample();
+                    }
+                    if let Some(ms) = config.delay
+                        && let Some(window) = gesture.sample(
+                            Instant::now(),
+                            Duration::from_millis(ms as u64),
+                            button(&gesture),
+                        )
+                    {
                         fire(window);
                     }
                 }
@@ -160,6 +177,7 @@ mod tests {
         let (events, received) = mpsc::channel();
         let (sampling, observed) = mpsc::channel();
         let settings = listen_with(
+            Config::default(),
             None,
             move |_| {
                 let down = button.load(Ordering::SeqCst);
@@ -171,14 +189,19 @@ mod tests {
             },
         );
         assert!(observed.recv_timeout(Duration::from_millis(60)).is_err());
-        settings.send(Some(500)).unwrap();
+        settings
+            .send(Config {
+                delay: Some(500),
+                translate: false,
+            })
+            .unwrap();
         assert!(!observed.recv_timeout(Duration::from_secs(2)).unwrap());
         let started = Instant::now();
         held.store(true, Ordering::SeqCst);
         assert_eq!(received.recv_timeout(Duration::from_secs(3)).unwrap(), 101);
         assert!(started.elapsed() >= DELAY);
         assert!(received.recv_timeout(Duration::from_millis(100)).is_err());
-        settings.send(None).unwrap();
+        settings.send(Config::default()).unwrap();
         drop(settings);
         assert_eq!(
             received.recv_timeout(Duration::from_secs(2)),

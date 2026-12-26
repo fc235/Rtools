@@ -11,6 +11,7 @@ mod plugin_ui;
 mod plugins;
 mod results;
 mod search;
+mod selection_ui;
 mod settings;
 mod store;
 mod theme;
@@ -21,7 +22,7 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use files::Files;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use platform::everything;
-use platform::{icon, middle, selection, shell, window};
+use platform::{icon, middle, selection, shell, tray, window};
 use results::{Action, Item, Kind, Mode};
 use search::Index;
 use std::cell::OnceCell;
@@ -42,13 +43,24 @@ const FOOTER_H: f32 = 34.0;
 const RESUME_FOR: Duration = Duration::from_secs(30);
 const RETURN_GLYPH: char = '\u{E751}';
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionTarget {
+    Panel,
+    Translate,
+}
+
 /// Messages from global inputs and background workers.
 enum Signal {
     Hotkey(u32, isize),
     Middle(isize),
     Activate,
+    Tray(tray::Command),
     /// Selected text grabbed from another app (None if nothing was selected).
-    Selection(selection::Capture, selection::Trigger, Option<String>),
+    Selection(
+        selection::Capture,
+        SelectionTarget,
+        Option<selection::Selection>,
+    ),
     Opened(Result<Option<AppRecord>, String>),
 }
 
@@ -128,6 +140,7 @@ struct App {
     palette: Palette,
     hwnd: isize,
     query: String,
+    panel: selection_ui::Panel,
     deferred_input: Vec<egui::Event>,
     composing: bool,
     selected: usize,
@@ -151,13 +164,16 @@ struct App {
     drop_grace: Option<Instant>,
     had_focus: bool,
     shown_at: Instant,
+    hotkey_retry_at: Instant,
     forced_focus: bool,
     focus_input: bool,
     placed: bool,
     signals: mpsc::Receiver<Signal>,
     sender: mpsc::Sender<Signal>,
+    tray: Option<tray::Tray>,
     hotkeys: hotkeys::Hotkeys,
-    middle: Option<mpsc::Sender<Option<u32>>>,
+    middle: Option<mpsc::Sender<middle::Config>>,
+    recent: Option<selection::Recent>,
     settings: settings::Draft,
     show_label: String,
     translate_label: String,
@@ -229,6 +245,7 @@ impl App {
 
         app.hwnd = hwnd;
         app.store = store::Store::load();
+        app.sync_tray(&ctx);
         if !app.store.app_files.is_empty() {
             app.sync_app_files();
         }
@@ -246,8 +263,14 @@ impl App {
             }
         }));
         let tx = app.sender.clone();
+        let recent = selection::Recent::start();
+        app.recent = Some(recent.clone());
         app.middle = Some(middle::listen(
-            app.store.shortcuts.middle_delay(),
+            middle::Config {
+                delay: app.store.shortcuts.middle_delay(),
+                translate: app.hotkeys.active.translate.is_some(),
+            },
+            recent,
             move |window| {
                 let _ = tx.send(Signal::Middle(window));
                 ctx.request_repaint();
@@ -264,6 +287,7 @@ impl App {
             palette,
             hwnd: 0,
             query: String::new(),
+            panel: Default::default(),
             deferred_input: Vec::new(),
             composing: false,
             selected: 0,
@@ -287,13 +311,16 @@ impl App {
             drop_grace: None,
             had_focus: false,
             shown_at: Instant::now(),
+            hotkey_retry_at: Instant::now(),
             forced_focus: false,
             focus_input: true,
             placed: false,
             signals,
             sender,
+            tray: None,
             hotkeys: Default::default(),
             middle: None,
+            recent: None,
             settings: Default::default(),
             show_label: String::new(),
             translate_label: String::new(),
@@ -305,6 +332,19 @@ impl App {
 
     fn hwnd(&self) -> HWND {
         self.hwnd as HWND
+    }
+
+    fn sync_tray(&mut self, ctx: &egui::Context) {
+        if !self.store.show_tray_icon {
+            self.tray = None;
+        } else if self.tray.is_none() && self.hwnd != 0 {
+            let tx = self.sender.clone();
+            let ctx = ctx.clone();
+            self.tray = tray::Tray::show(self.hwnd(), move |command| {
+                let _ = tx.send(Signal::Tray(command));
+                ctx.request_repaint();
+            });
+        }
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -349,9 +389,12 @@ impl App {
             {
                 Vec::new()
             }
-            View::Selection => {
-                results::selection_items(&self.query, &self.plugins.catalog, &self.store)
-            }
+            View::Selection => results::selection_items(
+                &self.panel.text,
+                &self.query,
+                &self.plugins.catalog,
+                &self.store,
+            ),
             View::Apps => results::build(
                 &self.query,
                 self.index.as_ref(),
@@ -385,6 +428,9 @@ impl App {
     }
 
     fn set_query(&mut self, ctx: &egui::Context, view: View, q: String) {
+        if !matches!(view, View::Selection | View::Files) {
+            self.panel.reset(ctx);
+        }
         self.view = view;
         self.query = q;
         self.on_query_changed();
@@ -476,6 +522,9 @@ impl App {
     }
 
     fn start_translation(&mut self, ctx: &egui::Context, text: String) {
+        if self.view == View::Selection {
+            self.panel.remember_filter(&self.query);
+        }
         self.plugin_task = None;
         self.view = View::Translate;
         self.deferred_input.clear();
@@ -496,6 +545,9 @@ impl App {
 
     fn back_to_search(&mut self, ctx: &egui::Context) {
         self.tr_rx = None;
+        if self.return_to_panel(ctx) {
+            return;
+        }
         let q = format!(
             "fy {}",
             self.tr_source
@@ -529,9 +581,21 @@ impl App {
                     })));
                     repaint.request_repaint();
                 });
-                self.hide(ctx);
+                if self.view == View::Files {
+                    self.hide_on_blur(ctx);
+                } else {
+                    self.hide(ctx);
+                }
             }
-            Action::Find => self.set_query(ctx, View::Files, String::new()),
+            Action::Find => {
+                let query = if self.view == View::Selection {
+                    self.panel.remember_filter(&self.query);
+                    self.panel.text.lines().collect::<Vec<_>>().join(" ")
+                } else {
+                    String::new()
+                };
+                self.set_query(ctx, View::Files, query);
+            }
             Action::UseResult(answer) => self.set_query(ctx, View::Result(Kind::Calc), answer),
             Action::Translate(text) => self.start_translation(ctx, text),
             Action::Settings => self.open_settings(ctx),
@@ -541,6 +605,7 @@ impl App {
             }
             Action::CompletePlugin(command) => self.set_query(ctx, View::Apps, command),
             Action::RunPlugin { id, keyword, input } => {
+                self.panel.editing = false;
                 match self.plugins.catalog.start(
                     ctx,
                     &self.store.enabled_plugins,
@@ -569,7 +634,8 @@ impl App {
     fn translate_own(&mut self, ctx: &egui::Context) {
         let text = match self.view {
             View::Translate | View::Settings => return,
-            View::Selection | View::Files | View::Result(_) => self.query.trim(),
+            View::Selection => &self.panel.text,
+            View::Files | View::Result(_) => self.query.trim(),
             View::Apps => match results::parse_mode(&self.query) {
                 Mode::Plugin(_) => return,
                 Mode::Translate(t) | Mode::Apps(t) | Mode::Calc(t) | Mode::Web(_, t) => t,
@@ -580,12 +646,7 @@ impl App {
         }
     }
 
-    fn capture_selection(
-        &self,
-        ctx: &egui::Context,
-        foreground: isize,
-        trigger: selection::Trigger,
-    ) {
+    fn capture_selection(&self, ctx: &egui::Context, foreground: isize, target: SelectionTarget) {
         if foreground == 0 || foreground == self.hwnd {
             return;
         }
@@ -595,30 +656,53 @@ impl App {
         let tx = self.sender.clone();
         let ctx = ctx.clone();
         let hwnd = self.hwnd;
+        let recent = self.recent.clone();
         std::thread::spawn(move || {
-            let text = capture.read(hwnd, trigger);
-            let _ = tx.send(Signal::Selection(capture, trigger, text));
+            let text = capture.read(hwnd, recent.as_ref());
+            let _ = tx.send(Signal::Selection(capture, target, text));
             ctx.request_repaint();
         });
+    }
+
+    fn show_capture(
+        &mut self,
+        ctx: &egui::Context,
+        target: SelectionTarget,
+        result: Option<selection::Selection>,
+    ) {
+        match result {
+            Some(selection::Selection::Item(text)) => {
+                self.show_selection(ctx, SelectionTarget::Panel, Some(text));
+                self.panel.editing = true;
+                self.notify("只读到整项，请在备选区选出需要的文字");
+            }
+            Some(selection::Selection::Preview(text)) => {
+                self.show_selection(ctx, SelectionTarget::Panel, Some(text));
+                self.notify("已恢复文字，请核对后再执行");
+            }
+            Some(selection::Selection::Live(text)) => self.show_selection(ctx, target, Some(text)),
+            None => self.show_selection(ctx, target, None),
+        }
     }
 
     fn show_selection(
         &mut self,
         ctx: &egui::Context,
-        trigger: selection::Trigger,
+        target: SelectionTarget,
         text: Option<String>,
     ) {
-        use selection::Trigger;
         self.reset_session(ctx);
-        match (trigger, text) {
-            (Trigger::Middle, text) => {
+        match (target, text) {
+            (SelectionTarget::Panel, text) => {
                 if text.is_none() {
                     self.notify("未读取到选中内容，可直接输入或粘贴");
                 }
-                self.set_query(ctx, View::Selection, text.unwrap_or_default());
+                self.panel.text = text.unwrap_or_default();
+                self.panel.editing = self.panel.text.is_empty();
+                self.set_query(ctx, View::Selection, String::new());
             }
-            (Trigger::Keyboard, Some(text)) => self.start_translation(ctx, text),
-            (Trigger::Keyboard, None) => {
+            (SelectionTarget::Translate, Some(text)) => self.start_translation(ctx, text),
+            (SelectionTarget::Translate, None) => {
                 self.set_query(ctx, View::Apps, "fy ".into());
                 self.notify("没有获取到选中的文字，可以直接输入要翻译的内容");
             }
@@ -657,21 +741,36 @@ impl App {
                     } else if foreground == self.hwnd {
                         self.translate_own(ctx);
                     } else {
-                        self.capture_selection(ctx, foreground, selection::Trigger::Keyboard);
+                        self.capture_selection(ctx, foreground, SelectionTarget::Translate);
                     }
                 }
                 Signal::Middle(foreground) => {
                     if self.store.shortcuts.middle_panel {
-                        self.capture_selection(ctx, foreground, selection::Trigger::Middle);
+                        self.capture_selection(ctx, foreground, SelectionTarget::Panel);
                     }
                 }
-                Signal::Activate => self.show(ctx),
-                Signal::Selection(capture, trigger, text) => {
-                    if (trigger == selection::Trigger::Keyboard
-                        || self.store.shortcuts.middle_panel)
+                Signal::Activate | Signal::Tray(tray::Command::Show) => self.show(ctx),
+                Signal::Tray(tray::Command::Settings) => {
+                    self.show(ctx);
+                    if self.view == View::Settings {
+                        self.settings.page = settings::Page::General;
+                    } else {
+                        self.open_settings(ctx);
+                    }
+                }
+                Signal::Tray(tray::Command::Quit) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Signal::Tray(tray::Command::TaskbarCreated) => {
+                    self.tray = None;
+                    self.sync_tray(ctx);
+                }
+                Signal::Selection(capture, target, text) => {
+                    if (target == SelectionTarget::Translate || self.store.shortcuts.middle_panel)
                         && capture.is_current()
                     {
-                        self.show_selection(ctx, trigger, text);
+                        self.show_capture(ctx, target, text);
                     }
                 }
                 Signal::Opened(Ok(Some(record))) => {
@@ -692,6 +791,22 @@ impl App {
     }
 
     fn poll_workers(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now >= self.hotkey_retry_at {
+            self.hotkey_retry_at = now + Duration::from_secs(1);
+            // Explorer may not have created its notification area at login yet.
+            self.sync_tray(ctx);
+            if self.hotkeys.retry(&self.store.shortcuts) {
+                self.update_labels();
+                if let Some(middle) = &self.middle {
+                    let _ = middle.send(middle::Config {
+                        delay: self.store.shortcuts.middle_delay(),
+                        translate: self.hotkeys.active.translate.is_some(),
+                    });
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if self.plugins.poll() && (self.plugin_query() || self.view == View::Selection) {
             self.refresh();
         }
@@ -931,21 +1046,37 @@ impl App {
     fn search_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
         let none = egui::Modifiers::NONE;
+        let editing = self.view == View::Selection && self.panel.editing;
+        let composing = self.view == View::Selection
+            && (self.composing
+                || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))));
         let (esc, enter, ctrl_enter, up, down, tab) = ctx.input_mut(|i| {
+            if composing {
+                return (false, false, false, false, false, false);
+            }
+            let newline = editing && i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, modifiers, pressed: true, .. } if modifiers.shift)
+            });
             (
                 i.consume_key(none, egui::Key::Escape),
-                i.consume_key(none, egui::Key::Enter),
+                !newline && i.consume_key(none, egui::Key::Enter),
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
-                i.consume_key(none, egui::Key::ArrowUp),
-                i.consume_key(none, egui::Key::ArrowDown),
+                !editing && i.consume_key(none, egui::Key::ArrowUp),
+                !editing && i.consume_key(none, egui::Key::ArrowDown),
                 i.consume_key(none, egui::Key::Tab),
             )
         });
-        if esc {
+        let finish_edit =
+            editing && (enter || ctrl_enter || tab || (esc && !self.panel.text.is_empty()));
+        if esc && !finish_edit {
             if self.plugin_task.is_some() {
                 self.notice = None;
                 self.on_query_changed();
                 self.focus_input = true;
+            } else if self.view == View::Selection && !self.query.is_empty() {
+                self.set_query(ctx, View::Selection, String::new());
+            } else if self.view == View::Files && self.panel.can_return() {
+                self.return_to_panel(ctx);
             } else {
                 if self.view == View::Apps && self.query.is_empty() {
                     self.hide(ctx);
@@ -956,7 +1087,7 @@ impl App {
             }
         }
         let n = self.items.len();
-        if n > 0 && (down || tab) {
+        if n > 0 && (down || (tab && !editing)) {
             self.selected = (self.selected + 1) % n;
             self.scroll_to_selected = true;
         }
@@ -995,7 +1126,10 @@ impl App {
             egui::Key::Num9,
         ];
         for (i, key) in digits.into_iter().enumerate() {
-            if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::ALT, key)) {
+            if !editing
+                && !composing
+                && ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::ALT, key))
+            {
                 chosen = Some((i, false));
             }
         }
@@ -1006,7 +1140,7 @@ impl App {
         let painter = ui.painter().clone();
         let (symbol, hint) = match self.view {
             View::Files => (glyph::FOLDER, "输入文件名、路径，或选择分类浏览"),
-            View::Selection => (glyph::PLUGIN, "输入要处理的内容"),
+            View::Selection => (glyph::SEARCH, "筛选操作或插件"),
             View::Result(kind) => (kind.glyph(), ""),
             View::Apps if self.plugin_query() => (glyph::PLUGIN, ""),
             _ => (glyph::SEARCH, "搜索应用或输入算式"),
@@ -1049,7 +1183,7 @@ impl App {
                 |ui| {
                     egui::TextEdit::singleline(&mut self.query)
                         .id(input_id())
-                        .char_limit(if self.view == View::Selection {
+                        .char_limit(if self.view == View::Files {
                             selection::MAX_CHARS
                         } else {
                             translate::MAX_CHARS + 4
@@ -1071,7 +1205,7 @@ impl App {
             "icon",
             Rect::from_min_max(bar.min, edit_rect.left_bottom()),
         );
-        if !self.composing {
+        if !self.composing && !editing {
             let start = if self.query.is_empty() {
                 edit_rect.left()
             } else {
@@ -1088,7 +1222,10 @@ impl App {
                 Rect::from_min_max(pos2(start, bar.top()), pos2(end, bar.bottom())),
             );
         }
-        if self.focus_input || !input.has_focus() {
+        if editing && (input.clicked() || input.is_pointer_button_down_on()) {
+            self.panel.editing = false;
+        }
+        if !self.panel.editing && (self.focus_input || !input.has_focus()) {
             input.request_focus();
             self.focus_input = false;
         }
@@ -1104,6 +1241,15 @@ impl App {
             self.plugin_output(ui, ctx, enter, ctrl_enter);
             return;
         }
+        if self.view == View::Selection {
+            self.selection_source(ui, ctx);
+            // Let the editor consume any text delivered in the same frame as Enter.
+            if finish_edit {
+                self.panel.editing = false;
+                input.request_focus();
+                ctx.request_repaint();
+            }
+        }
         if self.view == View::Files && file_ui::toolbar(ui, &p, &mut self.file_options) {
             self.on_query_changed();
             input.request_focus();
@@ -1116,10 +1262,13 @@ impl App {
             self.aggregate_view(ui, ctx);
             return;
         }
-        if (self.query.trim().is_empty() && matches!(self.files, Files::Idle))
+        if (self.view != View::Selection
+            && self.query.trim().is_empty()
+            && matches!(self.files, Files::Idle))
+            || (self.view == View::Selection && self.panel.text.trim().is_empty())
             || matches!(self.view, View::Result(_))
         {
-            if self.notice.is_some() {
+            if self.notice.is_some() || self.view == View::Selection {
                 self.draw_search_footer(ui);
             }
             return;
@@ -1134,7 +1283,7 @@ impl App {
         if enter && matches!(self.files, Files::Failed(_)) {
             self.on_query_changed();
             ctx.request_repaint();
-        } else if enter || ctrl_enter {
+        } else if !editing && (enter || ctrl_enter) {
             chosen = Some((self.selected, ctrl_enter));
         }
         divider(ui, &p);
@@ -1144,7 +1293,11 @@ impl App {
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .id_salt("results")
-                .max_height(MAX_VISIBLE as f32 * ROW_H)
+                .max_height(if self.panel.editing {
+                    5. * ROW_H
+                } else {
+                    MAX_VISIBLE as f32 * ROW_H
+                })
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for (i, item) in self.items.iter().enumerate() {
@@ -1220,7 +1373,13 @@ impl App {
     fn draw_empty(&self, ui: &mut egui::Ui) {
         let p = &self.palette;
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-        let msg = if self.view == View::Files {
+        let msg = if self.view == View::Selection {
+            if self.plugins.loading() {
+                "正在加载插件…"
+            } else {
+                "没有匹配的操作，按 Esc 清除筛选"
+            }
+        } else if self.view == View::Files {
             match &self.files {
                 Files::Failed(reason) => reason,
                 Files::Ready(_) => "没有找到文件或文件夹，试试更短的关键词",
@@ -1288,7 +1447,10 @@ impl App {
         let p = &self.palette;
         let selected = self.items.get(self.selected);
         let mut hints = vec![];
-        if let Some(item) = selected {
+        if self.view == View::Selection && self.panel.editing {
+            hints.push(("Enter", "完成编辑"));
+            hints.push(("Shift+Enter", "换行"));
+        } else if let Some(item) = selected {
             if self.items.len() > 1 {
                 hints.push(("↑↓", "选择"));
             }
@@ -1318,6 +1480,9 @@ impl App {
             hints.push(("Enter", "重试"));
         }
         let escape = match self.view {
+            View::Files if self.panel.can_return() => "返回操作",
+            View::Selection if self.panel.editing && !self.panel.text.is_empty() => "收起编辑",
+            View::Selection if !self.query.is_empty() => "清除筛选",
             View::Files | View::Selection => "返回应用",
             _ if self.query.is_empty() => "隐藏",
             _ => "清空",
@@ -1326,8 +1491,10 @@ impl App {
 
         let status = if let Some((msg, _)) = &self.notice {
             (msg.clone(), p.accent, None)
-        } else if self.view == View::Selection {
+        } else if self.view == View::Selection && !self.panel.editing {
             ("选择操作".into(), p.subtext, None)
+        } else if self.view == View::Selection {
+            Default::default()
         } else if self.view == View::Files {
             let dot = match self.files {
                 Files::Failed(_) => Some(Color32::from_rgb(234, 164, 68)),
@@ -1411,7 +1578,12 @@ impl App {
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        back_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "编辑原文"));
+        let back_label = if self.panel.can_return() {
+            "返回操作"
+        } else {
+            "编辑原文"
+        };
+        back_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, back_label));
         if back_resp.hovered() {
             painter.rect_filled(back_rect, 8.0, p.hover);
         }
@@ -1577,7 +1749,7 @@ impl App {
         if !enter_hint.is_empty() {
             hints.push(("Enter", enter_hint));
         }
-        hints.push(("Backspace", "编辑"));
+        hints.push(("Backspace", back_label));
         hints.push(("Esc", "关闭"));
         let status = match (&self.notice, &self.tr_state) {
             (Some((msg, _)), _) => (msg.clone(), p.accent, None),
@@ -1846,6 +2018,10 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("rtools")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/rtools.png"))
+                    .expect("invalid rtools window icon"),
+            )
             .with_visible(!background)
             .with_active(!background)
             .with_inner_size([WIDTH, INPUT_H])

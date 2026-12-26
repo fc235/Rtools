@@ -29,6 +29,7 @@ pub(crate) struct Draft {
     pub plugin_message: Option<Result<String, String>>,
     pub shortcuts: Shortcuts,
     pub startup: bool,
+    pub show_tray_icon: bool,
     saved_startup: Option<bool>,
     pub dirs: Vec<PathBuf>,
     pub app_files: Vec<PathBuf>,
@@ -41,6 +42,7 @@ pub(crate) struct Draft {
 impl Draft {
     pub fn modified(&self, store: &Store) -> bool {
         self.shortcuts != store.shortcuts
+            || self.show_tray_icon != store.show_tray_icon
             || self
                 .saved_startup
                 .is_some_and(|saved| saved != self.startup)
@@ -143,6 +145,7 @@ impl App {
         self.settings = Draft {
             startup: saved_startup.unwrap_or_default(),
             saved_startup,
+            show_tray_icon: self.store.show_tray_icon,
             shortcuts: self.store.shortcuts.clone(),
             dirs: self.store.app_dirs.clone(),
             app_files: self.store.app_files.clone(),
@@ -174,6 +177,7 @@ impl App {
             app_dirs: self.settings.dirs.clone(),
             app_files: self.settings.app_files.clone(),
             home_mode: self.settings.home_mode,
+            show_tray_icon: self.settings.show_tray_icon,
             ..self.store.clone()
         };
         let previous = &self.store.shortcuts;
@@ -197,11 +201,17 @@ impl App {
             self.hotkeys.apply(&next.shortcuts, save)?;
         }
         if let Some(middle) = &self.middle {
-            let _ = middle.send(next.shortcuts.middle_delay());
+            let _ = middle.send(crate::platform::middle::Config {
+                delay: next.shortcuts.middle_delay(),
+                translate: self.hotkeys.active.translate.is_some(),
+            });
         }
         let reindex = self.apply_store(ctx, next);
+        self.sync_tray(ctx);
         self.update_labels();
-        if reindex {
+        if self.store.show_tray_icon && self.hwnd != 0 && self.tray.is_none() {
+            self.notify("设置已保存，暂时无法显示托盘图标，将自动重试");
+        } else if reindex {
             self.notify("已保存，正在更新应用索引…");
         } else {
             self.notify("设置已生效");
@@ -303,7 +313,7 @@ impl App {
         ui.painter().text(
             r.left_center() + vec2(0., 13.),
             Align2::LEFT_CENTER,
-            "选中内容后按住滚轮，再选择翻译或插件命令",
+            "选中内容后按住滚轮，选择翻译、搜索本地文件或插件",
             FontId::proportional(12.5),
             p.faint,
         );
@@ -351,10 +361,10 @@ impl App {
         ui.add_space(10.);
         divider(ui, &p);
         ui.add_space(8.);
-        let mode = heading(ui, &p, "首页显示模式", "聚合模式显示固定和最近使用的应用");
+        let mode = heading(ui, &p, "首页显示模式", "完整模式显示固定和最近使用的应用");
         for (value, label, inset) in [
-            (HomeMode::List, "列表模式", 100.),
-            (HomeMode::Aggregate, "聚合模式", 0.),
+            (HomeMode::List, "简洁模式", 100.),
+            (HomeMode::Aggregate, "完整模式", 0.),
         ] {
             let (bg, fg) = if draft.home_mode == value {
                 (p.selected, p.accent)
@@ -368,6 +378,13 @@ impl App {
         ui.add_space(8.);
         divider(ui, &p);
         ui.add_space(8.);
+        let r = heading(
+            ui,
+            &p,
+            "显示系统托盘图标",
+            "左键打开面板，右键可进入设置或退出",
+        );
+        toggle(ui, &p, r, "显示系统托盘图标", &mut draft.show_tray_icon);
         if draft.saved_startup.is_some() {
             let r = heading(ui, &p, "开机启动", "登录 Windows 后在后台运行，不弹出面板");
             toggle(ui, &p, r, "开机启动", &mut draft.startup);

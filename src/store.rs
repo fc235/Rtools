@@ -52,7 +52,7 @@ impl Shortcuts {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Store {
     /// target → launch count
@@ -63,8 +63,25 @@ pub struct Store {
     pub app_files: Vec<PathBuf>,
     pub enabled_plugins: crate::plugins::Approvals,
     pub home_mode: HomeMode,
+    pub show_tray_icon: bool,
     pub recent_apps: Vec<AppRecord>,
     pub pinned_apps: Vec<AppRecord>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            usage: HashMap::new(),
+            shortcuts: Shortcuts::default(),
+            app_dirs: Vec::new(),
+            app_files: Vec::new(),
+            enabled_plugins: Default::default(),
+            home_mode: HomeMode::default(),
+            show_tray_icon: true,
+            recent_apps: Vec::new(),
+            pinned_apps: Vec::new(),
+        }
+    }
 }
 
 pub fn directory() -> Option<PathBuf> {
@@ -186,6 +203,7 @@ mod tests {
     #[test]
     fn old_state_gets_middle_click_and_keeps_usage_when_saving_preferences() {
         let mut store: Store = serde_json::from_str(r#"{"usage":{"app":7}}"#).unwrap();
+        assert!(store.show_tray_icon);
         assert_eq!(store.shortcuts.middle_delay(), Some(500));
         assert!(store.enabled_plugins.is_empty());
         store
@@ -196,6 +214,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("rtools-settings-{}.json", std::process::id()));
         store.write_to(&path).unwrap();
+        store.show_tray_icon = false;
         store.shortcuts.show = Some("alt+KeyU".into());
         store.shortcuts.keyboard_translation = false;
         store.shortcuts.hold_ms = 750;
@@ -207,6 +226,7 @@ mod tests {
         let saved: Store = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(saved.usage["app"], 7);
+        assert!(!saved.show_tray_icon);
         assert_eq!(saved.shortcuts, store.shortcuts);
         assert_eq!(saved.app_dirs, store.app_dirs);
         assert_eq!(saved.app_files, store.app_files);

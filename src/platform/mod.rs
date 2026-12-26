@@ -7,6 +7,7 @@ pub mod middle;
 pub mod selection;
 pub mod shell;
 pub mod startup;
+pub mod tray;
 pub mod window;
 
 /// Encodes a string as a null-terminated UTF-16 buffer.

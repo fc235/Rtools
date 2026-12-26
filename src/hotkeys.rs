@@ -38,6 +38,25 @@ impl Hotkeys {
         self.change(config, false, save)
     }
 
+    /// Recheck saved bindings without rewriting settings. This is used after
+    /// startup fallback, because another application may release the saved
+    /// key while rtools is still running.
+    pub fn retry(&mut self, config: &Shortcuts) -> bool {
+        let Some(manager) = self.manager.as_ref() else {
+            return false;
+        };
+        let previous = self.active;
+        let next = self.active.retry(config, |key, enable| {
+            if enable {
+                manager.register(key).is_ok()
+            } else {
+                manager.unregister(key).is_ok()
+            }
+        });
+        self.active = next;
+        self.active != previous
+    }
+
     fn change(
         &mut self,
         config: &Shortcuts,
@@ -223,6 +242,10 @@ impl Bindings {
         }
         Ok(next)
     }
+
+    fn retry(self, config: &Shortcuts, set: impl FnMut(HotKey, bool) -> bool) -> Self {
+        self.replace(config, true, set, || Ok(())).unwrap_or(self)
+    }
 }
 
 #[cfg(test)]
@@ -375,5 +398,29 @@ mod tests {
         assert_eq!(new.show, old().show);
         assert!(new.translate.is_none());
         assert_eq!(removed, [old().translate.unwrap()]);
+    }
+
+    #[test]
+    fn retry_restores_a_requested_key_after_fallback_becomes_available() {
+        let config = Shortcuts {
+            show: Some("alt+space".into()),
+            translate: Some("alt+q".into()),
+            ..Default::default()
+        };
+        let fallback = Bindings {
+            show: Some(parse("ctrl+space").unwrap()),
+            translate: old().translate,
+        };
+        let mut calls = Vec::new();
+        let restored = fallback.retry(&config, |key, enabled| {
+            calls.push((label(key), enabled));
+            true
+        });
+        assert_eq!(restored.show, old().show);
+        assert_eq!(restored.translate, old().translate);
+        assert_eq!(
+            calls,
+            [("Alt+Space".into(), true), ("Ctrl+Space".into(), false)]
+        );
     }
 }

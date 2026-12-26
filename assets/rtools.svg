@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
+  <defs>
+    <linearGradient id="tile" x1="10" y1="0" x2="50" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#398aff"/>
+      <stop offset=".5" stop-color="#345ff5"/>
+      <stop offset="1" stop-color="#3b32cd"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".32"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#0c127b" stop-opacity=".32"/>
+    </linearGradient>
+    <linearGradient id="leg" x1="36" y1="35" x2="45" y2="51" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#36b7fa"/>
+      <stop offset=".6" stop-color="#51f1ef"/>
+      <stop offset="1" stop-color="#74ffda"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="none" stroke="url(#rim)"/>
+  <path d="M26 35h14l11 15a1.25 1.25 0 0 1-1 2H39a3 3 0 0 1-2.5-1.3Z" fill="url(#leg)"/>
+  <path fill="white" fill-rule="evenodd" d="M15 15a3 3 0 0 1 3-3h16c9.4 0 15 5.7 15 14s-5.6 14-15 14h-8v10a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2Z M26 20.5a1.5 1.5 0 0 1 2.25-1.3l10 5.5a1.5 1.5 0 0 1 0 2.6l-10 5.5A1.5 1.5 0 0 1 26 31.5Z"/>
+</svg>

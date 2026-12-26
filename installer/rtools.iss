@@ -8,6 +8,7 @@ AppPublisherURL=https://github.com/fc235/Rtools
 AppUpdatesURL=https://github.com/fc235/Rtools/releases/latest
 DefaultDirName={localappdata}\Programs\rtools
 DisableProgramGroupPage=yes
+SetupIconFile=..\assets\rtools.ico
 UninstallDisplayIcon={app}\rtools.exe
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible

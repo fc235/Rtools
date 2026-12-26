@@ -228,21 +228,40 @@ pub fn build(query: &str, index: Option<&Index>, store: &Store, plugins: &Catalo
         .collect()
 }
 
-pub fn selection_items(text: &str, catalog: &Catalog, store: &Store) -> Vec<Item> {
+pub fn selection_items(text: &str, filter: &str, catalog: &Catalog, store: &Store) -> Vec<Item> {
     if text.trim().is_empty() {
         return Vec::new();
     }
-    let mut items = vec![Item::new(
-        Kind::Translate,
-        "中英翻译",
-        "在线翻译 · 确认后发送原文",
-        Action::Translate(text.into()),
-    )];
-    for (plugin, cmd) in catalog.commands(&store.enabled_plugins) {
-        items.push(plugin_action(plugin, cmd, text));
+    // Match action metadata only. Neither field goes through the home command parser.
+    let filter = filter.trim().to_lowercase();
+    let matches = |s: &str| filter.is_empty() || s.to_lowercase().contains(&filter);
+    let mut items = Vec::new();
+    if matches("中英翻译") || matches("translate") || matches("fy") {
+        items.push(Item::new(
+            Kind::Translate,
+            "中英翻译",
+            "在线翻译 · 确认后发送原文",
+            Action::Translate(text.into()),
+        ));
     }
-    if items.len() == 1 {
-        items.push(plugin_manager());
+    if matches("搜索本地文件") || matches("搜索文件") || matches("find") || matches("Everything")
+    {
+        let mut find = Item::new(
+            Kind::Command,
+            "搜索本地文件",
+            "Everything · 查找文件和文件夹",
+            Action::Find,
+        );
+        find.glyph = Some(glyph::FOLDER);
+        items.push(find);
+    }
+    for (plugin, cmd) in catalog.commands(&store.enabled_plugins) {
+        if matches(&cmd.title)
+            || matches(&plugin.meta.name)
+            || matches(&format!("/{}", cmd.keyword))
+        {
+            items.push(plugin_action(plugin, cmd, text));
+        }
     }
     items
 }

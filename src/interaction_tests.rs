@@ -174,7 +174,7 @@ fn drag_panel_from_search_icon_free_space_and_headers() {
     assert_eq!(ui.drag_panel(310., 32., Primary), 1);
     ui.assert_input("hello world");
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Middle, Some("example".into()));
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some("example".into()));
     assert_eq!(ui.drag_panel(31., 32., Primary), 1);
     assert_eq!(ui.drag_panel(300., ui.app.last_height - 16., Primary), 1);
     ui.app.view = View::Translate;
@@ -216,29 +216,63 @@ fn live_middle_selection() {
         Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*,
     };
     let mut ui = Launcher::new();
-    for (class, style, selection_end, expected) in [
-        ("LISTBOX", LBS_MULTIPLESEL as u32, 0, "first.txt\nlast.txt"),
-        ("EDIT", 0, 5, "Hello"),
-        ("EDIT", 0, 0, ""),
-        ("EDIT", ES_PASSWORD as u32, 5, ""),
+    // Stay above the translation limit so the hotkey test cannot send text online.
+    let copied = format!("  {}  ", "x".repeat(translate::MAX_CHARS + 1));
+    let key = hotkeys::parse("Alt+Q").unwrap();
+    ui.app.hotkeys.active.translate = Some(key);
+    use SelectionTarget::{Panel, Translate};
+    // Keep a single foreground window while swapping controls. Destroying it
+    // between captures lets Windows reactivate the previous application.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP | WS_VISIBLE,
+            0,
+            0,
+            180,
+            90,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let owner = unsafe {
+        CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    ui.app.hwnd = owner as isize;
+    for (class, style, selection_end, expected, target) in [
+        ("STATIC", 0, 0, copied.as_str(), Panel),
+        ("STATIC", 0, 0, copied.as_str(), Translate),
+        (
+            "LISTBOX",
+            LBS_MULTIPLESEL as u32,
+            0,
+            "first.txt\nlast.txt",
+            Panel,
+        ),
+        ("EDIT", 0, 5, "Hello", Panel),
+        ("EDIT", 0, 0, "", Panel),
+        ("EDIT", ES_PASSWORD as u32, 5, "", Panel),
     ] {
         ui.app.hide(&ui.ctx);
-        // Give the clipboard fallback a real owner while the fixture is active.
-        let (hwnd, control) = unsafe {
-            let root = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                wide("STATIC").as_ptr(),
-                null(),
-                WS_POPUP | WS_VISIBLE,
-                0,
-                0,
-                180,
-                90,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null(),
-            );
+        let control = unsafe {
             let w = CreateWindowExW(
                 0,
                 wide(class).as_ptr(),
@@ -248,55 +282,73 @@ fn live_middle_selection() {
                 0,
                 180,
                 90,
-                root,
+                hwnd,
                 null_mut(),
                 null_mut(),
                 null(),
             );
             assert!(!w.is_null());
-            window::force_foreground(root);
+            window::force_foreground(hwnd);
             SetFocus(w);
             if class == "EDIT" {
                 SendMessageW(w, EM_SETSEL, 0, selection_end);
-            } else {
+            } else if class == "LISTBOX" {
                 for name in ["first.txt", "skip.txt", "last.txt"] {
                     SendMessageW(w, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
                 }
                 SendMessageW(w, LB_SETSEL, 1, 0);
                 SendMessageW(w, LB_SETSEL, 1, 2);
             }
-            (root, w)
+            w
         };
-        let owner = unsafe {
-            CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                null_mut(),
-                null(),
-            )
+        // Simulate a custom view with no UIA text provider. The view handles
+        // Ctrl+C by delegating to a hidden edit control in the same process.
+        let copy_source = unsafe {
+            if class == "STATIC" {
+                let edit = CreateWindowExW(
+                    0,
+                    wide("EDIT").as_ptr(),
+                    wide(expected).as_ptr(),
+                    WS_CHILD,
+                    0,
+                    0,
+                    0,
+                    0,
+                    hwnd,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                assert!(!edit.is_null());
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                Some(edit)
+            } else {
+                None
+            }
         };
-        ui.app.hwnd = owner as isize;
-        // Simulate a hold only once the fixture has continuous foreground focus.
+        // Trigger only once the fixture has continuous foreground focus.
         let start = Instant::now();
         let mut focused_since = start;
         let mut last_activation = start;
         let mut sent = false;
-        while !ui.app.visible && start.elapsed() < Duration::from_secs(5) {
+        while !ui.app.visible && start.elapsed() < Duration::from_secs(8) {
             unsafe {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if let Some(edit) = copy_source
+                        && msg.hwnd == control
+                        && msg.message == WM_CHAR
+                        && msg.wParam == 3
+                    {
+                        SendMessageW(edit, WM_COPY, 0, 0);
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                if !sent && GetForegroundWindow() != hwnd {
+                if GetForegroundWindow() != hwnd {
+                    // The real launcher discards a capture when the foreground
+                    // changes. Re-arm only after the fixture regains focus.
+                    sent = false;
                     focused_since = Instant::now();
                     if last_activation.elapsed() >= Duration::from_millis(500) {
                         window::force_foreground(hwnd);
@@ -304,7 +356,11 @@ fn live_middle_selection() {
                     }
                 } else if !sent && focused_since.elapsed() >= Duration::from_millis(500) {
                     SetFocus(control);
-                    ui.app.sender.send(Signal::Middle(hwnd as isize)).unwrap();
+                    let signal = match target {
+                        Panel => Signal::Middle(hwnd as isize),
+                        Translate => Signal::Hotkey(key.id(), hwnd as isize),
+                    };
+                    ui.app.sender.send(signal).unwrap();
                     sent = true;
                 }
             }
@@ -312,17 +368,87 @@ fn live_middle_selection() {
             std::thread::sleep(Duration::from_millis(5));
         }
         unsafe {
-            DestroyWindow(hwnd);
-            DestroyWindow(owner);
+            DestroyWindow(control);
+            if let Some(edit) = copy_source {
+                DestroyWindow(edit);
+            }
         }
         assert!(sent, "test control never gained foreground focus");
         ui.frame(vec![]);
         assert!(
             ui.app.visible,
-            "panel failed to open for {class} style {style} expected {expected:?}"
+            "window failed to open for {class} style {style}, hotkey = {}",
+            target == Translate
         );
-        ui.assert_input(expected);
+        if target == Translate {
+            assert_eq!(ui.app.view, View::Translate);
+            assert_eq!(ui.app.tr_source, expected);
+            continue;
+        }
+        assert_eq!(ui.app.view, View::Selection);
+        assert_eq!(ui.app.panel.text, expected);
+        assert!(ui.app.query.is_empty());
+        assert_eq!(ui.app.panel.editing, expected.is_empty());
         assert!(ui.app.tr_rx.is_none());
+    }
+    unsafe {
+        DestroyWindow(hwnd);
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn recovered_text_needs_confirmation_for_both_shortcuts() {
+    for target in [SelectionTarget::Panel, SelectionTarget::Translate] {
+        let mut ui = Launcher::new();
+        let text = " /upper 待核对  ";
+        ui.app.show_capture(
+            &ui.ctx,
+            target,
+            Some(selection::Selection::Preview(text.into())),
+        );
+        ui.frame(vec![]);
+        assert_eq!(ui.app.view, View::Selection);
+        assert_eq!(ui.app.panel.text, text);
+        assert!(ui.app.tr_rx.is_none());
+        assert!(ui.app.plugin_task.is_none());
+        assert!(ui.app.notice.as_ref().unwrap().0.contains("核对"));
+    }
+}
+
+#[test]
+fn whole_item_capture_opens_for_review_and_keeps_only_highlighted_text() {
+    for target in [SelectionTarget::Panel, SelectionTarget::Translate] {
+        let mut ui = Launcher::new();
+        let text = "作者\n正文🙂 text\n09:00";
+        ui.app.show_capture(
+            &ui.ctx,
+            target,
+            Some(selection::Selection::Item(text.into())),
+        );
+        ui.frame(vec![]);
+        assert_eq!(ui.app.view, View::Selection);
+        assert!(ui.app.panel.editing);
+        assert_eq!(ui.app.panel.text, text);
+        assert!(ui.app.notice.as_ref().unwrap().0.contains("整项"));
+        let id = egui::Id::unique("selection_source");
+        let mut state = egui::TextEdit::load_state(&ui.ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(6), CCursor::new(3))));
+        egui::TextEdit::store_state(&ui.ctx, id, state);
+        let button = rendered_text(&mut ui)
+            .into_iter()
+            .find(|(s, _)| s == "仅保留选中")
+            .unwrap()
+            .1;
+        ui.click(button.x, button.y);
+        assert_eq!(ui.app.panel.text, "正文🙂");
+        assert!(!ui.app.panel.editing);
+        ui.assert_input("");
+        assert_eq!(ui.app.items[0].action, Action::Translate("正文🙂".into()));
+        assert!(ui.app.tr_rx.is_none());
+        assert!(ui.app.plugin_task.is_none());
     }
 }
 
@@ -331,11 +457,14 @@ fn middle_hold_opens_a_fresh_panel_even_when_the_source_exposes_no_text() {
     let mut ui = Launcher::new();
     ui.type_text("stale");
     ui.app.hide_on_blur(&ui.ctx);
-    ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Middle, None);
+    ui.app.show_selection(&ui.ctx, SelectionTarget::Panel, None);
     ui.frame(vec![]);
-    ui.assert_input("");
+    assert!(ui.app.panel.editing);
+    assert!(ui.app.panel.text.is_empty());
     ui.frame(vec![Event::Paste("quit".into())]);
+    assert_eq!(ui.app.panel.text, "quit");
+    ui.press(Key::Enter);
+    ui.assert_input("");
     assert!(
         ui.app
             .items
@@ -345,7 +474,7 @@ fn middle_hold_opens_a_fresh_panel_even_when_the_source_exposes_no_text() {
     assert!(ui.app.items.iter().all(|item| item.action != Action::Quit));
     assert!(ui.app.tr_rx.is_none());
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Keyboard, None);
+        .show_selection(&ui.ctx, SelectionTarget::Translate, None);
     ui.frame(vec![]);
     ui.assert_input("fy ");
 }
@@ -355,12 +484,13 @@ fn middle_hold_does_not_auto_translate_or_execute_the_selection() {
     let mut ui = Launcher::new();
     let text = "x".repeat(translate::MAX_CHARS + 1);
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Middle, Some(text.clone()));
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some(text.clone()));
     assert!(ui.app.tr_rx.is_none());
     assert!(ui.app.plugin_task.is_none());
-    assert_eq!(ui.app.query, text);
+    assert_eq!(ui.app.panel.text, text);
+    assert!(ui.app.query.is_empty());
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Keyboard, Some(text));
+        .show_selection(&ui.ctx, SelectionTarget::Translate, Some(text));
     assert_eq!(ui.app.view, View::Translate);
     assert!(ui.app.tr_rx.is_some());
 }
@@ -373,11 +503,13 @@ fn middle_hold_offers_only_explicit_actions_and_keeps_the_selection_as_data() {
     ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
     let text = "/lower  Hello\n世界";
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Middle, Some(text.into()));
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some(text.into()));
     ui.frame(vec![]);
-    ui.assert_input(text);
-    assert!(ui.app.items.iter().all(|i| i.kind != Kind::Plugin));
+    ui.assert_input("");
+    assert_eq!(ui.app.panel.text, text);
+    assert_eq!(ui.app.items.len(), 2);
     assert_eq!(ui.app.items[0].action, Action::Translate(text.into()));
+    assert_eq!(ui.app.items[1].action, Action::Find);
     ui.app.store.enabled_plugins = ui
         .app
         .plugins
@@ -385,7 +517,8 @@ fn middle_hold_offers_only_explicit_actions_and_keeps_the_selection_as_data() {
         .toggle("text-tools", &Default::default())
         .unwrap();
     ui.app.refresh();
-    assert_eq!(ui.app.items.len(), 4);
+    assert_eq!(ui.app.items.len(), 5);
+    ui.press(Key::ArrowDown);
     ui.press(Key::ArrowDown);
     assert_eq!(
         ui.app.items[ui.app.selected].action,
@@ -397,14 +530,164 @@ fn middle_hold_offers_only_explicit_actions_and_keeps_the_selection_as_data() {
     );
     assert!(ui.app.plugin_task.is_none());
     assert!(ui.app.tr_rx.is_none());
+    ui.type_text("文本工具");
+    assert_eq!(ui.app.items.len(), 3);
+    ui.press(Key::Escape);
+    ui.type_text("/UPP");
+    assert_eq!(ui.app.items.len(), 1);
+    assert!(
+        matches!(&ui.app.items[0].action, Action::RunPlugin { keyword, input, .. } if keyword == "upper" && input == text)
+    );
+    ui.press(Key::Escape);
+    assert_eq!(ui.app.panel.text, text);
     ui.press(Key::Escape);
     ui.assert_input("");
+    assert!(ui.app.panel.text.is_empty());
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Middle, Some("quit".into()));
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some("quit".into()));
     ui.frame(vec![]);
     assert!(ui.app.items.iter().all(|i| i.action != Action::Quit));
-    ui.type_text("!");
-    assert_eq!(ui.app.items[0].action, Action::Translate("quit!".into()));
+    ui.type_text("gg !");
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.view, View::Selection);
+    assert!(ui.app.items.is_empty());
+    assert!(
+        rendered_text(&mut ui)
+            .iter()
+            .any(|(s, _)| s.contains("没有匹配的操作"))
+    );
+    ui.press(Key::Escape);
+    ui.type_text("翻译");
+    assert_eq!(ui.app.items.len(), 1);
+    assert_eq!(ui.app.items[0].action, Action::Translate("quit".into()));
+}
+
+#[test]
+fn selection_find_uses_source_and_restores_filtered_panel() {
+    let mut ui = Launcher::new();
+    let source = "Rust  Programming\n报告";
+    ui.app
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some(source.into()));
+    ui.frame(vec![]);
+    ui.type_text("find");
+    assert_eq!(ui.app.items.len(), 1);
+    assert_eq!(ui.app.items[0].action, Action::Find);
+    assert!(matches!(ui.app.files, Files::Idle));
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.view, View::Files);
+    ui.assert_input("Rust  Programming 报告");
+    assert!(matches!(&ui.app.files, Files::Waiting {text,..} if text == "Rust  Programming 报告"));
+    ui.press(Key::Escape);
+    assert_eq!(ui.app.view, View::Selection);
+    ui.assert_input("find");
+    assert_eq!(ui.app.panel.text, source);
+    assert!(matches!(ui.app.files, Files::Idle));
+    ui.app.hide(&ui.ctx);
+    assert!(ui.app.panel.text.is_empty());
+}
+
+#[test]
+fn selection_preview_edits_and_clears_independently_of_filter() {
+    let mut ui = Launcher::new();
+    let click = |ui: &mut Launcher, label: &str| {
+        let labels = rendered_text(ui);
+        let pos = labels
+            .iter()
+            .find(|(s, _)| s == label)
+            .unwrap_or_else(|| panic!("missing {label} in {labels:?}"))
+            .1;
+        ui.click(pos.x, pos.y);
+    };
+    ui.app
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some("Hello".into()));
+    ui.frame(vec![]);
+    ui.type_text("fy");
+    click(&mut ui, "编辑");
+    ui.frame(vec![Event::Paste("\n世界".into())]);
+    click(&mut ui, "完成");
+    ui.assert_input("fy");
+    assert_eq!(
+        ui.app.items[0].action,
+        Action::Translate("Hello\n世界".into())
+    );
+    click(&mut ui, "清空");
+    assert!(ui.app.panel.text.is_empty());
+    assert!(ui.app.items.is_empty());
+    ui.frame(vec![Event::Paste("new text".into())]);
+    ui.press(Key::Enter);
+    ui.assert_input("fy");
+    assert_eq!(ui.app.items[0].action, Action::Translate("new text".into()));
+    assert!(ui.app.tr_rx.is_none());
+}
+
+#[test]
+fn selection_filter_click_and_alt_two_use_the_edited_text() {
+    let mut ui = Launcher::new();
+    ui.app.show_selection(&ui.ctx, SelectionTarget::Panel, None);
+    ui.frame(vec![]);
+    ui.type_text("gg example");
+    ui.click(200., 32.);
+    ui.assert_input("");
+    assert!(!ui.app.panel.editing);
+    let events = keystroke(Key::Num2).map(|mut e| {
+        if let Event::Key { modifiers, .. } = &mut e {
+            *modifiers = egui::Modifiers::ALT;
+        }
+        e
+    });
+    ui.frame(events.into());
+    ui.frame(vec![]);
+    assert_eq!(ui.app.view, View::Files);
+    ui.assert_input("gg example");
+}
+
+#[test]
+fn selection_editor_keeps_newlines_and_last_character_before_enter() {
+    let mut ui = Launcher::new();
+    ui.app.show_selection(&ui.ctx, SelectionTarget::Panel, None);
+    ui.frame(vec![]);
+    ui.type_text("first");
+    ui.frame(
+        keystroke(Key::Enter)
+            .map(|mut e| {
+                if let Event::Key { modifiers, .. } = &mut e {
+                    *modifiers = egui::Modifiers::SHIFT;
+                }
+                e
+            })
+            .into(),
+    );
+    assert_eq!(ui.app.panel.text, "first\n");
+    let mut events = vec![Event::Text("second".into())];
+    events.extend(keystroke(Key::Enter));
+    ui.frame(events);
+    ui.frame(vec![]);
+    assert_eq!(ui.app.panel.text, "first\nsecond");
+    ui.assert_input("");
+    assert!(ui.app.tr_rx.is_none());
+}
+
+#[test]
+fn selection_translation_uses_untruncated_text_and_returns_to_actions() {
+    let mut ui = Launcher::new();
+    // Over the translation limit, so no network call can be made.
+    let text = "a".repeat(translate::MAX_CHARS + 1);
+    ui.app
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some(text.clone()));
+    ui.frame(vec![]);
+    assert!(rendered_text(&mut ui).iter().any(|(s, _)| s == "展开编辑"));
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.view, View::Translate);
+    assert_eq!(ui.app.tr_source, text);
+    ui.press(Key::Backspace);
+    assert_eq!(ui.app.view, View::Selection);
+    ui.assert_input("");
+    ui.type_text("find");
+    ui.app.translate_own(&ui.ctx);
+    assert_eq!(ui.app.tr_source, text);
+    ui.press(Key::Backspace);
+    ui.assert_input("find");
+    assert_eq!(ui.app.panel.text, text);
 }
 
 #[test]
@@ -432,9 +715,10 @@ fn live_middle_plugin() {
         .unwrap();
     let text = "/lower  Hello\n世界";
     ui.app
-        .show_selection(&ui.ctx, selection::Trigger::Middle, Some(text.into()));
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some(text.into()));
     ui.frame(vec![]);
-    ui.press(Key::ArrowDown);
+    ui.type_text("大写");
+    assert_eq!(ui.app.items.len(), 1);
     ui.press(Key::Enter);
     let start = Instant::now();
     while ui.app.plugin_task.as_ref().unwrap().result.is_none() {
@@ -447,8 +731,9 @@ fn live_middle_plugin() {
         Some(Ok(text.to_uppercase()))
     );
     ui.press(Key::Escape);
-    ui.assert_input(text);
-    assert_eq!(ui.app.items.len(), 4);
+    ui.assert_input("大写");
+    assert_eq!(ui.app.panel.text, text);
+    assert_eq!(ui.app.items.len(), 1);
 }
 
 #[test]
@@ -850,6 +1135,59 @@ fn local_apps_shows_only_the_heading_and_removable_entries() {
 }
 
 #[test]
+fn tray_commands_reopen_hidden_panel_keep_settings_draft_and_quit() {
+    let mut ui = Launcher::new();
+    ui.app.hide(&ui.ctx);
+    ui.app
+        .sender
+        .send(Signal::Tray(tray::Command::Show))
+        .unwrap();
+    ui.focus_frame(true, Default::default());
+    ui.assert_input("");
+    ui.app
+        .sender
+        .send(Signal::Tray(tray::Command::Settings))
+        .unwrap();
+    ui.focus_frame(true, Default::default());
+    assert_eq!(ui.app.view, View::Settings);
+    let (_, pos) = rendered_text(&mut ui)
+        .into_iter()
+        .find(|(s, _)| s == "显示系统托盘图标")
+        .unwrap();
+    ui.click(716., pos.y);
+    assert!(!ui.app.settings.show_tray_icon);
+    assert!(ui.app.store.show_tray_icon);
+    assert!(ui.app.settings.modified(&ui.app.store));
+    ui.app.hide_on_blur(&ui.ctx);
+    ui.app
+        .sender
+        .send(Signal::Tray(tray::Command::Settings))
+        .unwrap();
+    ui.focus_frame(true, Default::default());
+    assert!(ui.app.visible);
+    assert_eq!(ui.app.view, View::Settings);
+    assert!(!ui.app.settings.show_tray_icon);
+    ui.press(Key::Escape);
+    ui.app.open_settings(&ui.ctx);
+    assert!(ui.app.settings.show_tray_icon);
+    ui.app.hide(&ui.ctx);
+    ui.app
+        .sender
+        .send(Signal::Tray(tray::Command::Quit))
+        .unwrap();
+    let out = ui
+        .ctx
+        .run_ui(Default::default(), |root| ui.app.handle_signals(root.ctx()));
+    assert!(
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
+    );
+    out.drop_without_applying_deltas();
+}
+
+#[test]
 fn startup_toggle_is_a_draft_until_saved() {
     let mut ui = Launcher::new();
     ui.click(700., 32.);
@@ -892,6 +1230,9 @@ fn startup_save_and_rollback_in_isolated_profile() {
     ui.click(700., 32.);
     let y = ui.app.last_height;
     assert!(!ui.app.settings.startup);
+    assert!(ui.app.settings.show_tray_icon);
+    ui.click(716., y - 126.);
+    assert!(!ui.app.settings.show_tray_icon);
     ui.click(716., y - 90.);
     assert!(ui.app.settings.startup);
     assert!(!startup::enabled().unwrap());
@@ -900,16 +1241,21 @@ fn startup_save_and_rollback_in_isolated_profile() {
     ui.click(684., y - 30.);
     assert!(ui.app.settings.error.is_some());
     assert!(!startup::enabled().unwrap());
+    assert!(ui.app.store.show_tray_icon);
     fs::remove_dir(&block).unwrap();
     ui.click(684., y - 30.);
     ui.assert_input("");
     assert!(startup::enabled().unwrap());
+    assert!(!store::Store::load().show_tray_icon);
     ui.click(700., 32.);
     assert!(ui.app.settings.startup);
+    assert!(!ui.app.settings.show_tray_icon);
+    ui.click(716., y - 126.);
     ui.click(716., y - 90.);
     ui.click(684., y - 30.);
     ui.assert_input("");
     assert!(!startup::enabled().unwrap());
+    assert!(store::Store::load().show_tray_icon);
 }
 
 #[test]
@@ -999,7 +1345,13 @@ fn live_save_settings_and_index_a_custom_folder() {
     assert_eq!(ui.app.show_label, "Ctrl+Alt+Shift+F20");
     assert!(ui.app.hotkeys.active.translate.is_none());
     assert_eq!(ui.app.translate_label, "未启用");
-    assert_eq!(rx.try_recv().unwrap(), Some(hold));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        middle::Config {
+            delay: Some(hold),
+            translate: false
+        }
+    );
     let saved = store::Store::load();
     assert_eq!(saved.app_dirs, [folder]);
     assert_eq!(saved.shortcuts, ui.app.store.shortcuts);
@@ -1248,6 +1600,33 @@ fn blur_then_hotkey_restores_file_search_without_retyping() {
     ui.assert_input("");
     assert_eq!(ui.app.view, View::Apps);
     assert!(ui.app.items.is_empty());
+}
+
+#[test]
+fn opening_a_file_from_find_keeps_the_search_session_for_resume() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("report");
+    ui.app.files = Files::Ready(vec![everything::Hit {
+        name: "report.txt".into(),
+        path: r"C:\__rtools_missing_report__.txt".into(),
+        ..Default::default()
+    }]);
+    ui.app.refresh();
+    ui.press(Key::Enter);
+    let item = ui.app.items[0].clone();
+    ui.app.run(&ui.ctx, item, false);
+    assert!(!ui.app.visible);
+    assert!(ui.app.resume_until.is_some());
+    assert_eq!(ui.app.view, View::Files);
+    assert_eq!(ui.app.query, "report");
+
+    ui.app.sender.send(Signal::Activate).unwrap();
+    ui.focus_frame(true, Default::default());
+    assert!(ui.app.visible);
+    assert_eq!(ui.app.view, View::Files);
+    assert_eq!(ui.app.query, "report");
 }
 
 #[test]
@@ -1773,7 +2152,7 @@ fn aggregate_save_and_context_menu_in_isolated_profile() {
         ui.click(pos.x, pos.y);
     };
     ui.click(700., 32.);
-    click(&mut ui, "聚合模式");
+    click(&mut ui, "完整模式");
     click(&mut ui, "保存并生效");
     assert_eq!(store::Store::load().home_mode, HomeMode::Aggregate);
     let record = AppRecord {
@@ -1813,7 +2192,7 @@ fn aggregate_setting_cancel_and_empty_home() {
     ui.click(700., 32.);
     let (_, pos) = rendered_text(&mut ui)
         .into_iter()
-        .find(|(s, _)| s == "聚合模式")
+        .find(|(s, _)| s == "完整模式")
         .unwrap();
     ui.click(pos.x, pos.y);
     assert_eq!(ui.app.settings.home_mode, HomeMode::Aggregate);
