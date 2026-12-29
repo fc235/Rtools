@@ -105,7 +105,14 @@ fn spawn_executable(path: &Path, target: &str) -> Result<(), String> {
         .stderr(Stdio::null());
 
     match cmd.spawn() {
-        Ok(_child) => Ok(()),
+        Ok(mut child) => {
+            // Do not block the launcher while the program runs. On Unix we
+            // must still wait for a directly spawned child to release its PID.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
         Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => open_with_system(target),
         Err(e) => Err(format!("无法打开 {target}（{e}）")),
     }
@@ -186,7 +193,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("fixture.in"), "ok").unwrap();
         let script = dir.path().join("run script.sh");
-        fs::write(&script, "#!/bin/sh\ncp fixture.in script.out\n").unwrap();
+        fs::write(
+            &script,
+            "#!/bin/sh\necho $$ > pid\ncp fixture.in script.out\n",
+        )
+        .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         open(script.to_str().unwrap()).unwrap();
@@ -200,6 +211,24 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        let pid = fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        assert!(pid > 0);
+        // Signal zero only checks for existence. A zombie still has a PID.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "child was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 
     #[test]

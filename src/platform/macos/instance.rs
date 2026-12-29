@@ -37,6 +37,7 @@ pub fn claim(background: bool) -> Result<Option<Instance>, ()> {
 fn claim_at(lock_path: PathBuf, sock_path: PathBuf, background: bool) -> Result<Option<Instance>, ()> {
     let Ok(lock_file) = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
