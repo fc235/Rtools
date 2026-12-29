@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, macos-15-intel]
+        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,4 +53,4 @@ jobs:
           ./installer/build_macos.sh
           plutil -lint target/dist/Rtools.app/Contents/Info.plist
           codesign --verify --strict --deep target/dist/Rtools.app
-          lipo target/dist/Rtools.app/Contents/MacOS/rtools -verify_arch "$(uname -m)"
+          lipo target/dist/Rtools.app/Contents/MacOS/rtools -verify_arch arm64

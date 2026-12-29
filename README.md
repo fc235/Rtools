@@ -4,7 +4,7 @@
 
 ## macOS 支持
 
-在 macOS 上支持原生 Apple Silicon / Intel 运行与打包（`Rtools.app`）：
+macOS 版仅支持搭载 Apple Silicon（M 系列芯片）的 Mac。`Rtools.app` 以 arm64 原生运行。
 
 - **应用索引与拼音搜索**：自动索引 `/Applications`、`/System/Applications`、`~/Applications`、Finder 及 Spotlight 发现的 `.app` 应用，支持中文显示名（如「日历」「系统设置」）与英文名双重匹配及拼音首字母搜索。
 - **Spotlight 文件搜索**：输入 `find` 回车即可通过系统内置 Spotlight (`mdfind`) 搜索本地文件、文件夹和应用，支持分类筛选与名称/大小/时间排序。
@@ -15,7 +15,7 @@
 
 ### macOS 构建与打包
 
-在 macOS 上使用支持 Rust 2024 edition 的工具链执行：
+在 M 系列 Mac 上使用支持 Rust 2024 edition 的原生工具链（`aarch64-apple-darwin`）构建。
 
 ```bash
 # 运行测试
