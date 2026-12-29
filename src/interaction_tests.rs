@@ -446,6 +446,18 @@ fn live_middle_selection() {
 }
 
 #[test]
+fn missing_selection_never_submits_previous_text_for_translation() {
+    let mut ui = Launcher::new();
+    ui.app.panel.text = "previous text".into();
+    ui.app.show_capture(&ui.ctx, SelectionTarget::Translate, None);
+    ui.frame(vec![]);
+    ui.assert_input("fy ");
+    assert!(ui.app.panel.text.is_empty());
+    assert!(ui.app.tr_rx.is_none());
+    assert!(ui.app.plugin_task.is_none());
+}
+
+#[test]
 fn recovered_text_needs_confirmation_for_both_shortcuts() {
     for target in [SelectionTarget::Panel, SelectionTarget::Translate] {
         let mut ui = Launcher::new();
