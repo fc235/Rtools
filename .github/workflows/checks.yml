@@ -53,4 +53,4 @@ jobs:
           ./installer/build_macos.sh
           plutil -lint target/dist/Rtools.app/Contents/Info.plist
           codesign --verify --strict --deep target/dist/Rtools.app
-          lipo -verify_arch "$(uname -m)" target/dist/Rtools.app/Contents/MacOS/rtools
+          lipo target/dist/Rtools.app/Contents/MacOS/rtools -verify_arch "$(uname -m)"
