@@ -161,13 +161,14 @@ fn icon_to_rgba(icon: HICON) -> Option<Rgba> {
             let mut buf = read_bitmap(ii.hbmColor, w, h)?;
             // Old icons have no alpha channel; their transparency lives in the AND mask
             // (white = transparent).
-            let has_alpha = buf.chunks_exact(4).any(|px| px[3] != 0);
+            let (pixels, _) = buf.as_chunks_mut::<4>();
+            let has_alpha = pixels.iter().any(|px| px[3] != 0);
             let mask = if has_alpha || ii.hbmMask.is_null() {
                 None
             } else {
                 read_bitmap(ii.hbmMask, w, h)
             };
-            for (i, px) in buf.chunks_exact_mut(4).enumerate() {
+            for (i, px) in pixels.iter_mut().enumerate() {
                 px.swap(0, 2); // BGRA -> RGBA
                 if !has_alpha {
                     let transparent = mask.as_ref().is_some_and(|m| m[i * 4] != 0);

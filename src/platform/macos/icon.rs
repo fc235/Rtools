@@ -94,7 +94,7 @@ fn aspect_fit_rect(src_w: usize, src_h: usize, target: CGFloat) -> CGRect {
 
 /// CoreGraphics renders premultiplied alpha; egui expects straight (unmultiplied) RGBA8.
 fn unpremultiply_rgba(pixels: &mut [u8]) {
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[0] = 0;
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(rgba.height, ICON_SIZE);
         assert_eq!(rgba.pixels.len(), ICON_SIZE * ICON_SIZE * 4);
         assert!(
-            rgba.pixels.chunks_exact(4).any(|px| px[3] > 0),
+            rgba.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
             "expected at least one visible pixel"
         );
     }

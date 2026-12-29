@@ -376,12 +376,13 @@ fn run_query(query: &Query, mut superseded: impl FnMut() -> bool) -> Reply {
         }
     }
 
-    if eof && !pending.is_empty() && !query.enough(hits.len(), raw_seen) {
-        if let Ok(path_str) = std::str::from_utf8(&pending)
-            && let Some(hit) = evaluate_path(path_str, &expr, query.details, plan.browse_only, true)
-        {
-            query.add(&mut hits, hit);
-        }
+    if eof
+        && !pending.is_empty()
+        && !query.enough(hits.len(), raw_seen)
+        && let Ok(path_str) = std::str::from_utf8(&pending)
+        && let Some(hit) = evaluate_path(path_str, &expr, query.details, plan.browse_only, true)
+    {
+        query.add(&mut hits, hit);
     }
 
     drop(stdout);
@@ -1273,14 +1274,14 @@ mod tests {
             ..Default::default()
         };
 
-        let mut asc = vec![a.clone(), c.clone(), b.clone()];
+        let mut asc = [a.clone(), c.clone(), b.clone()];
         asc.sort_by(|x, y| Sort::Size.compare(x, y, false));
         assert_eq!(
             asc.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             ["small.txt", "big.txt", "folder"]
         );
 
-        let mut desc = vec![a, b, c];
+        let mut desc = [a, b, c];
         desc.sort_by(|x, y| Sort::Size.compare(x, y, true));
         assert_eq!(
             desc.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
