@@ -21,12 +21,22 @@ macOS 版仅支持搭载 Apple Silicon（M 系列芯片）的 Mac。`Rtools.app`
 # 运行测试
 cargo test
 
-# 编译并打包成 Rtools.app（输出到 target/dist/Rtools.app）
+# 构建单文件、应用和安装包
 ./installer/build_macos.sh
 
 # 启动应用
 open target/dist/Rtools.app
 ```
+
+构建结果在 `target/dist/`。GitHub Actions 在推送后将以下文件和 `SHA256SUMS` 保存到 `Rtools-macOS-arm64` 构建产物中。
+
+| 文件 | 用法 |
+| --- | --- |
+| `Rtools-版本号-macOS-arm64-standalone.zip` | 在 Mac 上解压得到单个可执行文件 `rtools`，在终端用 `./rtools` 启动。 |
+| `Rtools-版本号-macOS-arm64.zip` | 解压得到 `Rtools.app`，可直接双击试用。 |
+| `Rtools-版本号-macOS-arm64.pkg` | 双击安装到 `/Applications/Rtools.app`。 |
+
+试用版程序使用临时签名，安装包未签名。两者均未经过 Apple 公证，macOS 可能阻止首次启动或安装。
 
 ## 下载
 

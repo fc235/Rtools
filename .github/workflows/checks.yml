@@ -47,10 +47,52 @@ jobs:
       - name: Build Windows executable
         if: runner.os == 'Windows'
         run: cargo build --locked --release
-      - name: Package and verify macOS app
+      - name: Build and verify Apple Silicon packages
         if: runner.os == 'macOS'
         run: |
           ./installer/build_macos.sh
-          plutil -lint target/dist/Rtools.app/Contents/Info.plist
-          codesign --verify --strict --deep target/dist/Rtools.app
-          lipo target/dist/Rtools.app/Contents/MacOS/rtools -verify_arch arm64
+          cd target/dist
+          mkdir verify
+          unzip -q *-standalone.zip -d verify
+          ditto -x -k *-arm64.zip verify
+          test -x verify/rtools
+          cmp rtools verify/rtools
+          codesign --verify --strict verify/rtools
+          codesign --verify --strict --deep verify/Rtools.app
+          lipo verify/Rtools.app/Contents/MacOS/rtools -verify_arch arm64
+      - name: Save macOS downloads
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Rtools-macOS-arm64
+          path: |
+            target/dist/*.zip
+            target/dist/*.pkg
+            target/dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+      - name: Install and smoke-test macOS builds
+        if: runner.os == 'macOS' && github.event_name == 'push'
+        working-directory: target/dist
+        run: |
+          sudo -n /usr/sbin/installer -pkg ./*.pkg -target /
+          app=/Applications/Rtools.app
+          codesign --verify --strict --deep "$app"
+          cmp Rtools.app/Contents/MacOS/rtools "$app/Contents/MacOS/rtools"
+          for exe in ./verify/rtools "$app/Contents/MacOS/rtools"; do
+            echo "Starting $exe"
+            "$exe" > launch.log 2>&1 &
+            pid=$!
+            sleep 6
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat launch.log
+              if grep -Eqi 'NoSuitableAdapter|No (suitable |available )?(GPU |graphics )?adapter|NotFound.*[Mm]etal' launch.log; then
+                echo "::warning::No Metal adapter on this runner. Check startup on a Mac."
+                continue
+              fi
+              exit 1
+            fi
+            kill "$pid"
+            wait "$pid" || true
+            echo "Startup check passed for $exe"
+          done

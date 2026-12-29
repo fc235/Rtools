@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "This packaging script must run on macOS." >&2
+if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
+  echo "Run this script in a native Apple Silicon terminal." >&2
   exit 1
 fi
 
@@ -21,9 +21,10 @@ PY
 )"
 
 echo "Building rtools v${VERSION} for macOS ($(uname -m))..."
-cargo build --locked --release
+cargo build --locked --release --target-dir "$ROOT_DIR/target"
 
 DIST_DIR="$ROOT_DIR/target/dist"
+BASE="Rtools-${VERSION}-macOS-arm64"
 APP_DIR="$DIST_DIR/Rtools.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -32,13 +33,15 @@ RES_DIR="$CONTENTS/Resources"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
-cp "$ROOT_DIR/target/release/rtools" "$MACOS_DIR/rtools"
-chmod +x "$MACOS_DIR/rtools"
+install -m 755 "$ROOT_DIR/target/release/rtools" "$DIST_DIR/rtools"
+lipo "$DIST_DIR/rtools" -verify_arch arm64
+cp "$DIST_DIR/rtools" "$MACOS_DIR/rtools"
 
 # Build .icns from assets/rtools.png using built-in sips + iconutil
-ICONSET_DIR="$(mktemp -d)/rtools.iconset"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+ICONSET_DIR="$WORK_DIR/rtools.iconset"
 mkdir -p "$ICONSET_DIR"
-trap 'rm -rf "$(dirname "$ICONSET_DIR")"' EXIT
 
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$ROOT_DIR/assets/rtools.png" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
@@ -82,7 +85,18 @@ cat > "$CONTENTS/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc sign so macOS Gatekeeper / Accessibility permissions track the app bundle cleanly.
-codesign --force --deep --sign - "$APP_DIR"
+# The standalone signature must be independent of the bundle's Info.plist.
+codesign --force --sign - --identifier com.rtools.launcher.standalone "$DIST_DIR/rtools"
+codesign --force --sign - "$APP_DIR"
+plutil -lint "$CONTENTS/Info.plist"
+codesign --verify --strict "$DIST_DIR/rtools"
+codesign --verify --strict --deep "$APP_DIR"
 
-echo "Packaged: $APP_DIR"
+# Stage fresh archives to avoid retaining entries from a previous build.
+cd "$DIST_DIR"
+zip -q "$WORK_DIR/$BASE-standalone.zip" rtools
+ditto -c -k --keepParent Rtools.app "$WORK_DIR/$BASE.zip"
+productbuild --component "$APP_DIR" /Applications "$WORK_DIR/$BASE.pkg"
+mv "$WORK_DIR/$BASE-standalone.zip" "$WORK_DIR/$BASE.zip" "$WORK_DIR/$BASE.pkg" .
+shasum -a 256 "$BASE-standalone.zip" "$BASE.zip" "$BASE.pkg" > SHA256SUMS
+cat SHA256SUMS
