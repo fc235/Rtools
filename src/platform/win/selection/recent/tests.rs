@@ -147,7 +147,9 @@ fn live_native_copy() {
 }
 
 // Return errors so the parent test can always close its own browser window.
-pub(in crate::platform::selection) fn check_browser_drag(focus: Focus) -> Result<(), &'static str> {
+pub(in crate::platform::win::selection) fn check_browser_drag(
+    focus: Focus,
+) -> Result<(), &'static str> {
     use windows::Win32::UI::Accessibility::UIA_NamePropertyId;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
     let _com = crate::platform::shell::init_automation().ok_or("COM")?;

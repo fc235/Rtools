@@ -197,6 +197,7 @@ impl Entry {
 
     /// Add an alternate searchable name (for example the English bundle stem
     /// alongside a localized macOS app display name).
+    #[cfg(any(target_os = "macos", test))]
     pub fn with_alias(mut self, alias: &str) -> Self {
         let alias = alias.trim();
         if alias.is_empty() {

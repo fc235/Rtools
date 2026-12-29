@@ -3,6 +3,7 @@ use super::*;
 use crate::platform::wide;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
+    Foundation::HWND,
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardOwner,
