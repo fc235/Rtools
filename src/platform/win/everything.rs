@@ -590,9 +590,7 @@ mod tests {
     #[ignore = "requires the local Everything index"]
     fn live_everything() {
         let client = Client::spawn();
-        let source = std::env::current_dir()
-            .unwrap()
-            .join(r"src\platform\everything.rs");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file!());
         let query = format!("\"{}\"", source.display());
         let run = |q: &str| {
             client
