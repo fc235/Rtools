@@ -449,7 +449,8 @@ fn live_middle_selection() {
 fn missing_selection_never_submits_previous_text_for_translation() {
     let mut ui = Launcher::new();
     ui.app.panel.text = "previous text".into();
-    ui.app.show_capture(&ui.ctx, SelectionTarget::Translate, None);
+    ui.app
+        .show_capture(&ui.ctx, SelectionTarget::Translate, None);
     ui.frame(vec![]);
     ui.assert_input("fy ");
     assert!(ui.app.panel.text.is_empty());
@@ -1559,8 +1560,7 @@ fn startup_save_and_rollback_in_isolated_profile() {
         #[cfg(windows)]
         let key = platform::wide(&format!(r"Software\rtools-test-{}", child.id()));
         #[cfg(target_os = "macos")]
-        let plist =
-            std::env::temp_dir().join(format!("rtools-startup-test-{}.plist", child.id()));
+        let plist = std::env::temp_dir().join(format!("rtools-startup-test-{}.plist", child.id()));
         let result = child.wait_with_output().unwrap();
         #[cfg(windows)]
         unsafe {
@@ -1668,17 +1668,11 @@ fn live_save_settings_and_index_a_custom_folder() {
     let folder = PathBuf::from(root).join("快捷工具");
     fs::create_dir(&folder).unwrap();
     #[cfg(target_os = "macos")]
-    let (script_name, script_query, expected_label) = (
-        "本地验证7726.sh",
-        "bdyz7726.sh",
-        "Ctrl+Option+Shift+F20",
-    );
+    let (script_name, script_query, expected_label) =
+        ("本地验证7726.sh", "bdyz7726.sh", "Ctrl+Option+Shift+F20");
     #[cfg(not(target_os = "macos"))]
-    let (script_name, script_query, expected_label) = (
-        "本地验证7726.Bat",
-        "bdyz7726.bat",
-        "Ctrl+Alt+Shift+F20",
-    );
+    let (script_name, script_query, expected_label) =
+        ("本地验证7726.Bat", "bdyz7726.bat", "Ctrl+Alt+Shift+F20");
     let script = folder.join(script_name);
     fs::write(&script, "@rem Test only, do not execute").unwrap();
     #[cfg(unix)]
@@ -2181,7 +2175,9 @@ fn home_and_settings_drops_save_in_isolated_profile_without_executing() {
         }
         fs::write(f, "@echo sentinel>ran.txt").unwrap();
         #[cfg(unix)]
-        if f.extension().is_some_and(|e| !e.eq_ignore_ascii_case("txt")) {
+        if f.extension()
+            .is_some_and(|e| !e.eq_ignore_ascii_case("txt"))
+        {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
         }

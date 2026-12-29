@@ -193,7 +193,11 @@ pub fn parse(spec: &str) -> Result<HotKey, String> {
         "alt+tab",
         "ctrl+alt+delete",
     ];
-    if key.key == Code::F12 || RESERVED.iter().any(|s| s.parse::<HotKey>().ok() == Some(key)) {
+    if key.key == Code::F12
+        || RESERVED
+            .iter()
+            .any(|s| s.parse::<HotKey>().ok() == Some(key))
+    {
         return Err(format!("{} 是保留快捷键，请更换", label(key)));
     }
     Ok(key)

@@ -4,6 +4,8 @@ mod runtime;
 
 use eframe::egui;
 use serde::Deserialize;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -11,8 +13,6 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
 };
-#[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
@@ -121,7 +121,10 @@ impl Manifest {
         #[cfg(windows)]
         let valid_ext = matches!(ext.to_ascii_lowercase().as_str(), "ps1" | "exe");
         #[cfg(not(windows))]
-        let valid_ext = matches!(ext.to_ascii_lowercase().as_str(), "py" | "sh" | "zsh" | "bin");
+        let valid_ext = matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "py" | "sh" | "zsh" | "bin"
+        );
         if !valid_ext
             || reserved_device(stem)
             || !stem.starts_with(char::is_alphanumeric)

@@ -49,8 +49,7 @@ fn render_icon(path: &str) -> Option<Rgba> {
 
     let color_space = CGColorSpace::new_device_rgb()?;
     // Big-endian 32-bit RGBA places bytes in [R, G, B, A] memory order on all CPUs.
-    let bitmap_info =
-        CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
 
     let mut pixels = vec![0u8; ICON_SIZE * ICON_SIZE * 4];
     let ctx = unsafe {

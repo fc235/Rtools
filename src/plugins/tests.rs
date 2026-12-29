@@ -172,7 +172,13 @@ fn entries_are_regular_file_names_not_dos_devices_or_paths() {
 
     #[cfg(not(windows))]
     {
-        for valid in ["main.py", "run.sh", "script.zsh", "tool.bin", "测试 程序.bin"] {
+        for valid in [
+            "main.py",
+            "run.sh",
+            "script.zsh",
+            "tool.bin",
+            "测试 程序.bin",
+        ] {
             let manifest = json!({
                 "api_version": 1, "id": "test", "name": "test", "version": "1",
                 "entry": valid, "commands": [{"keyword": "abc", "title": "test"}]

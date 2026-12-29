@@ -1271,9 +1271,7 @@ impl App {
         }
         let mut chosen = None;
         for (i, key) in DIGITS.into_iter().enumerate() {
-            if !editing
-                && !composing
-                && ctx.input_mut(|inp| inp.consume_key(QUICK_SELECT_MOD, key))
+            if !editing && !composing && ctx.input_mut(|inp| inp.consume_key(QUICK_SELECT_MOD, key))
             {
                 chosen = Some((i, false));
             }

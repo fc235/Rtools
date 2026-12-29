@@ -383,12 +383,7 @@ impl App {
         const TRAY_LABEL: &str = "显示菜单栏图标";
         #[cfg(not(target_os = "macos"))]
         const TRAY_LABEL: &str = "显示系统托盘图标";
-        let r = heading(
-            ui,
-            &p,
-            TRAY_LABEL,
-            "左键打开面板，右键可进入设置或退出",
-        );
+        let r = heading(ui, &p, TRAY_LABEL, "左键打开面板，右键可进入设置或退出");
         toggle(ui, &p, r, TRAY_LABEL, &mut draft.show_tray_icon);
         if draft.saved_startup.is_some() {
             #[cfg(target_os = "macos")]

@@ -9,8 +9,8 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu,
-    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString, ns_string};
 
@@ -165,8 +165,20 @@ impl Tray {
         let target: &AnyObject = &handler;
 
         let ivars = handler.ivars();
-        add_menu_item(&ivars.menu, ns_string!("打开 rtools"), target, sel!(onShow:), mtm);
-        add_menu_item(&ivars.menu, ns_string!("设置"), target, sel!(onSettings:), mtm);
+        add_menu_item(
+            &ivars.menu,
+            ns_string!("打开 rtools"),
+            target,
+            sel!(onShow:),
+            mtm,
+        );
+        add_menu_item(
+            &ivars.menu,
+            ns_string!("设置"),
+            target,
+            sel!(onSettings:),
+            mtm,
+        );
         add_menu_item(
             &ivars.menu,
             ns_string!("检查更新"),
@@ -175,7 +187,13 @@ impl Tray {
             mtm,
         );
         ivars.menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_menu_item(&ivars.menu, ns_string!("退出 rtools"), target, sel!(onQuit:), mtm);
+        add_menu_item(
+            &ivars.menu,
+            ns_string!("退出 rtools"),
+            target,
+            sel!(onQuit:),
+            mtm,
+        );
         ivars
             .menu
             .setDelegate(Some(ProtocolObject::from_ref(&*handler)));

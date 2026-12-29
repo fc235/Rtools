@@ -1,6 +1,13 @@
 //! One invocation = one process. Arguments are never part of a command line.
 use super::Plugin;
 use serde::Deserialize;
+use std::{
+    io::{Read, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 #[cfg(windows)]
 use std::{
     os::windows::{
@@ -8,13 +15,6 @@ use std::{
         process::CommandExt,
     },
     path::PathBuf,
-};
-use std::{
-    io::{Read, Write},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::{

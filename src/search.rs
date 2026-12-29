@@ -896,7 +896,10 @@ mod tests {
         index.set_app_files(&[]);
         assert_eq!(index.len(), 2);
         assert!(index.search("gj", 5, &usage).is_empty());
-        assert_eq!(index.search("tm.app", 5, &usage)[0].target, "/Other/同名.app");
+        assert_eq!(
+            index.search("tm.app", 5, &usage)[0].target,
+            "/Other/同名.app"
+        );
     }
 
     #[cfg(windows)]
@@ -995,7 +998,10 @@ mod tests {
     #[test]
     fn direct_names_beat_fuzzy_or_initials_matches_and_short_queries_avoid_random_scripts() {
         let mut apps = vec![
-            Entry::new("Deploy Agent".into(), "/Users/me/Tools/Deploy Agent.sh".into()),
+            Entry::new(
+                "Deploy Agent".into(),
+                "/Users/me/Tools/Deploy Agent.sh".into(),
+            ),
             Entry::new("Chrome Beta".into(), "/Applications/Chrome Beta.app".into()),
         ];
         for path in [
@@ -1057,7 +1063,10 @@ mod tests {
             apps.len(),
             start.elapsed()
         );
-        assert!(apps.iter().all(|entry| is_app_bundle(Path::new(&entry.target))));
+        assert!(
+            apps.iter()
+                .all(|entry| is_app_bundle(Path::new(&entry.target)))
+        );
     }
 
     #[cfg(windows)]

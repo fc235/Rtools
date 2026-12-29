@@ -276,7 +276,8 @@ pub fn selection_items(text: &str, filter: &str, catalog: &Catalog, store: &Stor
         ));
     }
     let engine = crate::platform::everything::ENGINE_NAME;
-    if matches("搜索本地文件") || matches("搜索文件") || matches("find") || matches(engine) {
+    if matches("搜索本地文件") || matches("搜索文件") || matches("find") || matches(engine)
+    {
         let mut find = Item::new(
             Kind::Command,
             "搜索本地文件",

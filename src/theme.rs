@@ -211,7 +211,9 @@ fn find_pingfang() -> Option<std::path::PathBuf> {
 #[cfg(target_os = "macos")]
 fn ttc_num_fonts(bytes: &[u8]) -> Option<u32> {
     if bytes.len() >= 12 && &bytes[0..4] == b"ttcf" {
-        Some(u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]))
+        Some(u32::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11],
+        ]))
     } else {
         None
     }
