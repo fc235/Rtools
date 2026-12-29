@@ -21,7 +21,7 @@ PY
 )"
 
 echo "Building rtools v${VERSION} for macOS ($(uname -m))..."
-cargo build --release
+cargo build --locked --release
 
 DIST_DIR="$ROOT_DIR/target/dist"
 APP_DIR="$DIST_DIR/Rtools.app"

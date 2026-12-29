@@ -1,0 +1,56 @@
+name: Cross-platform checks
+
+on:
+  push:
+    branches: [main, feature/macos-support]
+  pull_request:
+    branches: [main, feature/macos-support]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc -vV
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Test
+        run: cargo test --locked
+      - name: Test bundled and native plugins in temporary profiles
+        run: cargo test --locked -- --ignored --test-threads=1 plugins::tests::live_ live_middle_plugin live_plugin_
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build Windows executable
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release
+      - name: Package and verify macOS app
+        if: runner.os == 'macOS'
+        run: |
+          ./installer/build_macos.sh
+          plutil -lint target/dist/Rtools.app/Contents/Info.plist
+          codesign --verify --strict --deep target/dist/Rtools.app
+          lipo -verify_arch "$(uname -m)" target/dist/Rtools.app/Contents/MacOS/rtools
