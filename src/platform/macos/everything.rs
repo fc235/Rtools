@@ -1,7 +1,6 @@
 //! Spotlight (`mdfind`) file search backend for macOS, matching the Windows Everything client API.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -127,6 +126,45 @@ struct Query {
     descending: bool,
 }
 
+impl Query {
+    fn enough(&self, count: usize, raw_seen: usize) -> bool {
+        // A later hit can still win any explicit sort.
+        if self.sort != Sort::Relevance {
+            return false;
+        }
+        let max = self.max as usize;
+        let limit = if self.details {
+            max.saturating_mul(8).min(400).max(max)
+        } else {
+            max
+        };
+        count >= limit || raw_seen >= limit.saturating_mul(4).max(1600)
+    }
+
+    fn add(&self, hits: &mut Vec<Hit>, hit: Hit) {
+        let same_path = |row: &Hit| row.name == hit.name && row.path == hit.path;
+        if self.sort == Sort::Relevance {
+            if !hits.iter().any(same_path) {
+                hits.push(hit);
+            }
+            return;
+        }
+        let max = self.max as usize;
+        // Keep only the best rows, in stable order. Repeated paths from a
+        // direct lookup and mdfind must occupy a single slot.
+        let pos = hits.partition_point(|row| {
+            self.sort.compare(row, &hit, self.descending) != Ordering::Greater
+        });
+        if pos >= max || hits.iter().any(same_path) {
+            return;
+        }
+        if hits.len() == max {
+            hits.pop();
+        }
+        hits.insert(pos, hit);
+    }
+}
+
 /// Dedicated background worker that runs Spotlight (`mdfind`) queries and cancels stale ones.
 pub struct Client {
     tx: mpsc::Sender<(Query, mpsc::Sender<Reply>)>,
@@ -214,38 +252,17 @@ fn run_query(query: &Query, mut superseded: impl FnMut() -> bool) -> Reply {
     };
     let plan = compile_plan(&expr);
 
-    // Cap candidates so broad queries return quickly while still leaving enough headroom
-    // for sorting (e.g. Size / Modified / Name) before truncating to `query.max`.
     let max_results = query.max as usize;
-    let hit_cap = if query.details {
-        if query.sort == Sort::Relevance {
-            max_results.saturating_mul(8).min(400).max(max_results)
-        } else {
-            max_results.saturating_mul(8).clamp(400, 800).max(max_results)
-        }
-    } else {
-        max_results
-    };
-    let raw_cap = hit_cap.saturating_mul(4).max(1600);
-
-    let mut seen = HashSet::new();
     let mut hits = Vec::with_capacity(max_results.min(64));
 
     // Check explicit existing paths directly so exact path queries (e.g. a directory itself
     // or a freshly created/unindexed file) always appear even if `-onlyin` excludes the root.
     for candidate in &plan.direct_candidates {
-        if hits.len() >= hit_cap {
+        if query.enough(hits.len(), 0) {
             break;
         }
-        if let Some(hit) = evaluate_path(
-            candidate,
-            &expr,
-            query.details,
-            plan.browse_only,
-            false,
-            &mut seen,
-        ) {
-            hits.push(hit);
+        if let Some(hit) = evaluate_path(candidate, &expr, query.details, plan.browse_only, false) {
+            query.add(&mut hits, hit);
         }
     }
 
@@ -261,7 +278,12 @@ fn run_query(query: &Query, mut superseded: impl FnMut() -> bool) -> Reply {
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
             return Err(UNAVAILABLE);
         }
         Err(_) => return Err(UNRESPONSIVE),
@@ -304,7 +326,7 @@ fn run_query(query: &Query, mut superseded: impl FnMut() -> bool) -> Reply {
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            return Err(UNRESPONSIVE);
         }
         if rc == 0 {
             continue;
@@ -328,12 +350,11 @@ fn run_query(query: &Query, mut superseded: impl FnMut() -> bool) -> Reply {
                                     query.details,
                                     plan.browse_only,
                                     true,
-                                    &mut seen,
                                 )
                             {
-                                hits.push(hit);
+                                query.add(&mut hits, hit);
                             }
-                            if hits.len() >= hit_cap || raw_seen >= raw_cap {
+                            if query.enough(hits.len(), raw_seen) {
                                 stopped_early = true;
                                 break;
                             }
@@ -348,41 +369,30 @@ fn run_query(query: &Query, mut superseded: impl FnMut() -> bool) -> Reply {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => return Err(UNRESPONSIVE),
             }
         } else if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-            break;
+            return Err(UNRESPONSIVE);
         }
     }
 
-    if eof && !pending.is_empty() && hits.len() < hit_cap {
+    if eof && !pending.is_empty() && !query.enough(hits.len(), raw_seen) {
         if let Ok(path_str) = std::str::from_utf8(&pending)
-            && let Some(hit) = evaluate_path(
-                path_str,
-                &expr,
-                query.details,
-                plan.browse_only,
-                true,
-                &mut seen,
-            )
+            && let Some(hit) = evaluate_path(path_str, &expr, query.details, plan.browse_only, true)
         {
-            hits.push(hit);
+            query.add(&mut hits, hit);
         }
     }
 
     drop(stdout);
     if stopped_early {
         drop(guard);
-    } else if let Some(status) = guard.wait()
-        && !status.success()
-        && hits.is_empty()
+    } else if !guard.wait().is_some_and(|status| status.success())
+        && (hits.is_empty() || query.sort != Sort::Relevance)
     {
         return Err(UNAVAILABLE);
     }
 
-    if query.sort != Sort::Relevance {
-        hits.sort_by(|a, b| query.sort.compare(a, b, query.descending));
-    }
     hits.truncate(max_results);
     Ok(hits)
 }
@@ -393,7 +403,6 @@ fn evaluate_path(
     details: bool,
     browse_only: bool,
     from_spotlight: bool,
-    seen: &mut HashSet<String>,
 ) -> Option<Hit> {
     if full_path.is_empty() {
         return None;
@@ -442,9 +451,6 @@ fn evaluate_path(
         return None;
     }
 
-    if !seen.insert(full_path.to_owned()) {
-        return None;
-    }
     Some(hit)
 }
 
@@ -1042,6 +1048,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sorted_results_include_late_matches_and_keep_only_the_requested_count() {
+        let query = Query {
+            text: "report".into(),
+            max: 16,
+            details: true,
+            sort: Sort::Size,
+            descending: true,
+        };
+        let mut hits = Vec::new();
+        for size in 1..=401 {
+            if query.enough(hits.len(), size as usize - 1) {
+                break;
+            }
+            query.add(
+                &mut hits,
+                Hit {
+                    name: format!("report-{size}"),
+                    size: Some(size),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(hits.first().unwrap().size, Some(401));
+        assert_eq!(hits.len(), 16);
+        assert_eq!(hits.last().unwrap().size, Some(386));
+        assert!(!query.enough(hits.len(), 2000));
+    }
+
+    #[test]
+    fn sorted_results_match_a_full_sort_for_all_orders_and_deduplicate_paths() {
+        let input: Vec<_> = (0..50)
+            .map(|i| Hit {
+                name: format!("report-{}", (i * 17) % 50),
+                size: (i % 4 != 0).then_some(i % 5),
+                created: Some(i),
+                modified: Some(50 - i),
+                ..Default::default()
+            })
+            .collect();
+        for sort in [Sort::Size, Sort::Created, Sort::Modified, Sort::Name] {
+            for descending in [false, true] {
+                let query = Query {
+                    text: "report".into(),
+                    max: 8,
+                    details: true,
+                    sort,
+                    descending,
+                };
+                let mut expected = input.clone();
+                expected.sort_by(|a, b| sort.compare(a, b, descending));
+                let mut hits = Vec::new();
+                for hit in &input {
+                    query.add(&mut hits, hit.clone());
+                    query.add(&mut hits, hit.clone());
+                    assert!(hits.len() <= 8);
+                }
+                assert!(
+                    hits.iter()
+                        .map(|h| &h.name)
+                        .eq(expected.iter().take(8).map(|h| &h.name)),
+                    "{sort:?} desc={descending}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn formats_filetime_ticks_and_rejects_invalid_values() {
         let time = format_time(133_500_000_000_000_000).unwrap();
         assert!(time.starts_with("2024-"), "got {time}");
@@ -1089,8 +1162,16 @@ mod tests {
         );
 
         let doc_plan = compile_plan(&parse_query("file: ext:pdf;doc <cat | dog>").unwrap());
-        assert!(doc_plan.spotlight_query.contains("kMDItemFSName == '*.pdf'c"));
-        assert!(doc_plan.spotlight_query.contains("kMDItemFSName == '*.doc'c"));
+        assert!(
+            doc_plan
+                .spotlight_query
+                .contains("kMDItemFSName == '*.pdf'c")
+        );
+        assert!(
+            doc_plan
+                .spotlight_query
+                .contains("kMDItemFSName == '*.doc'c")
+        );
         assert!(doc_plan.spotlight_query.contains("'*cat*'cd"));
         assert!(doc_plan.spotlight_query.contains("'*dog*'cd"));
         assert!(doc_plan.spotlight_query.contains(" || "));
@@ -1123,7 +1204,8 @@ mod tests {
 
     #[test]
     fn post_filter_handles_path_negation_and_or_expressions() {
-        let expr = parse_query(r#"file: ext:rs !"/target/" <"src/main.rs" | "src/files.rs">"#).unwrap();
+        let expr =
+            parse_query(r#"file: ext:rs !"/target/" <"src/main.rs" | "src/files.rs">"#).unwrap();
         let make = |path: &str, name: &str| Hit {
             name: name.into(),
             path: path.into(),
@@ -1155,11 +1237,23 @@ mod tests {
 
     #[test]
     fn natural_sorting_orders_numbers_logically_and_puts_missing_values_last() {
-        let mut names = ["file10.txt", "file2.txt", "File1.txt", "file20.txt", "file02.txt"];
+        let mut names = [
+            "file10.txt",
+            "file2.txt",
+            "File1.txt",
+            "file20.txt",
+            "file02.txt",
+        ];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(
             names,
-            ["File1.txt", "file2.txt", "file02.txt", "file10.txt", "file20.txt"]
+            [
+                "File1.txt",
+                "file2.txt",
+                "file02.txt",
+                "file10.txt",
+                "file20.txt"
+            ]
         );
 
         let a = Hit {
@@ -1228,7 +1322,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!apps.is_empty());
-        assert!(apps.iter().all(|h| !h.is_folder && h.name.ends_with(".app")));
+        assert!(
+            apps.iter()
+                .all(|h| !h.is_folder && h.name.ends_with(".app"))
+        );
 
         let root = std::env::current_dir().unwrap().join("src");
         let query = format!(r#"file: ext:rs "{}/""#, root.display());
