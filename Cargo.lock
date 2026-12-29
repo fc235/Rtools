@@ -2866,13 +2866,14 @@ dependencies = [
 
 [[package]]
 name = "rtools"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "fuzzy-matcher",
  "global-hotkey",
  "pinyin",
  "raw-window-handle",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",

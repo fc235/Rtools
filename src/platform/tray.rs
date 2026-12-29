@@ -31,6 +31,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 pub enum Command {
     Show,
     Settings,
+    CheckUpdate,
     Quit,
     TaskbarCreated,
 }
@@ -151,6 +152,7 @@ fn menu(hwnd: HWND, x: i32, y: i32) -> Option<Command> {
         }
         AppendMenuW(menu, MF_STRING, 1, w!("打开 rtools"));
         AppendMenuW(menu, MF_STRING, 2, w!("设置"));
+        AppendMenuW(menu, MF_STRING, 4, w!("检查更新"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 3, w!("退出 rtools"));
         // A notification menu needs a foreground owner and a posted message
@@ -170,6 +172,7 @@ fn menu(hwnd: HWND, x: i32, y: i32) -> Option<Command> {
         match selected {
             1 => Some(Command::Show),
             2 => Some(Command::Settings),
+            4 => Some(Command::CheckUpdate),
             3 => Some(Command::Quit),
             _ => {
                 Shell_NotifyIconW(NIM_SETFOCUS, &identity(hwnd));

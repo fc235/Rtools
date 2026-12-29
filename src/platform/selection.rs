@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod recent;
+pub use clipboard::clipboard_text;
 pub use recent::Recent;
 pub(super) use recent::Tracker;
 
@@ -694,8 +695,29 @@ fn send_copy() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // A noninteractive station has no foreground window. Address the test EDIT
+    // by handle, then use the same selection providers as a middle-button hold.
+    pub(crate) fn read_test_editor(hwnd: isize) -> Selection {
+        let _com = crate::platform::shell::init_automation().unwrap();
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let element = unsafe { automation.ElementFromHandle(HWND(hwnd as _)) }.unwrap();
+        let focus = Focus {
+            window: hwnd,
+            control: hwnd,
+            pid: std::process::id(),
+        };
+        assert!(safe_control(&element));
+        let text = accessible_selection(&element)
+            .filter(|s| !s.is_empty())
+            .or_else(|| edit_text(&element, focus))
+            .and_then(captured_text)
+            .expect("missing native selection");
+        Selection::Live(text)
+    }
 
     #[test]
     #[ignore = "opens a local test page in an isolated Chrome profile"]

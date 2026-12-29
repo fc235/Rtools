@@ -67,6 +67,21 @@ fn only_accepts_fresh_copies_owned_by_the_editor() {
 }
 
 #[test]
+fn preview_accepts_only_complete_bounded_unicode_text() {
+    let preview = |s: &str| {
+        let data = fixture(CF_UNICODETEXT, &utf16(s));
+        // SAFETY: the private HGLOBAL lives through the entire read.
+        unsafe { read_unicode_handle(data.handle) }.and_then(super::super::captured_text)
+    };
+    let text = "  /upper  中🙂\r\nquit  ";
+    assert_eq!(preview(text).as_deref(), Some(text));
+    let limit = "🙂".repeat(super::super::MAX_CHARS);
+    assert_eq!(preview(&limit).as_ref(), Some(&limit));
+    assert_eq!(preview(&(limit + "a")), None);
+    assert_eq!(preview("  \r\n"), None);
+}
+
+#[test]
 fn decodes_only_terminated_valid_utf16() {
     assert_eq!(decode(&wide("test 中🙂")).as_deref(), Some("test 中🙂"));
     assert_eq!(decode(&wide("hello\0ignored")).as_deref(), Some("hello"));

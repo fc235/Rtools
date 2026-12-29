@@ -161,7 +161,7 @@ impl App {
         next.save()?;
         self.store = next;
         Ok(if enable {
-            "已启用，返回首页输入 / 查看命令"
+            "已启用，选中文字后长按中键，或在首页输入 / 查看命令"
         } else {
             "插件已停用"
         }
@@ -177,7 +177,7 @@ impl App {
         if example {
             plugins::install_example(root)?;
             self.plugins.reload(ctx);
-            Ok("已添加示例，启用「文本工具」后试试 /upper hello".into())
+            Ok("已添加示例，启用「文本工具」后试试选中文字并长按中键".into())
         } else {
             plugins::ensure_directory(root)?;
             shell::open(root.to_str().ok_or("无效的插件目录")?)?;
@@ -276,7 +276,7 @@ impl App {
         line(
             ui,
             info.translate(vec2(0., -11.)),
-            "首页输入 / 查看命令，或输入 /命令 参数 后按回车运行。",
+            "选中文字后长按中键，或在首页输入 / 查看命令。支持剪贴板预览的命令可省略参数。",
             theme::bold(14.),
             p.text,
         );

@@ -38,6 +38,17 @@ pub struct Manifest {
 pub struct Command {
     pub keyword: String,
     pub title: String,
+    #[serde(default)]
+    pub on_empty: OnEmpty,
+}
+
+/// Applies only to an exact slash command. The wire format remains API 1.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnEmpty {
+    #[default]
+    Run,
+    PreviewClipboard,
 }
 
 fn reserved_device(stem: &str) -> bool {

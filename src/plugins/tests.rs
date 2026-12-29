@@ -64,6 +64,10 @@ fn broken_manifests_are_diagnosed_without_hiding_healthy_plugins() {
             json!([{"keyword":"A","title":"1"},{"keyword":"a","title":"2"}]),
         ),
         ("commands", json!([{"keyword":"a b","title":"1"}])),
+        (
+            "commands",
+            json!([{"keyword":"a","title":"1","on_empty":"automatic"}]),
+        ),
         ("id", json!("")),
     ]
     .into_iter()
@@ -79,7 +83,7 @@ fn broken_manifests_are_diagnosed_without_hiding_healthy_plugins() {
     let catalog = Catalog::load(root);
     assert_eq!(catalog.plugins.len(), 1);
     assert_eq!(catalog.plugins[0].meta.id, "test");
-    assert_eq!(catalog.problems.len(), 13);
+    assert_eq!(catalog.problems.len(), 14);
 }
 
 #[test]

@@ -1,11 +1,14 @@
 //! Keep external text separate from the action filter and the home command parser.
 use super::{App, View, egui, input_id, selection, settings, text_galley, theme};
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
+use std::sync::mpsc;
 
 #[derive(Default)]
 pub(super) struct Panel {
     pub text: String,
     pub editing: bool,
+    pub from_clipboard: bool,
+    pub clipboard: Option<mpsc::Receiver<Option<String>>>,
     return_filter: Option<String>,
 }
 
@@ -31,6 +34,50 @@ impl Panel {
 }
 
 impl App {
+    pub(super) fn preview_clipboard(&mut self, ctx: &egui::Context) {
+        if self.panel.clipboard.is_some() {
+            return;
+        }
+        // Delayed clipboard rendering can block. Dropping the receiver on edit,
+        // blur or navigation prevents a late read replacing newer input.
+        let (tx, rx) = mpsc::channel();
+        self.panel.clipboard = Some(rx);
+        self.items.clear();
+        self.notice = None;
+        let owner = self.hwnd;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if tx.send(selection::clipboard_text(owner)).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn poll_clipboard(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.panel.clipboard else {
+            return;
+        };
+        let text = match rx.try_recv() {
+            Ok(text) => text,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        if let Some(text) = text {
+            self.panel.reset(ctx);
+            self.panel.text = text;
+            self.panel.from_clipboard = true;
+            self.focus_input = true;
+            self.notify("已载入剪贴板，请核对后执行");
+        } else {
+            if self.panel.text.is_empty() {
+                self.panel.editing = true;
+            }
+            self.notify("未读到可用的剪贴板文字，上限 16,384 字符");
+        }
+        self.refresh_actions();
+        ctx.request_repaint();
+    }
+
     pub(super) fn return_to_panel(&mut self, ctx: &egui::Context) -> bool {
         let Some(filter) = self.panel.return_filter.take() else {
             return false;
@@ -55,24 +102,37 @@ impl App {
         );
         let edit = settings::right(header, 60., 70.).shrink2(vec2(0., 3.));
         let clear = settings::right(header, 0., 54.).shrink2(vec2(0., 3.));
+        let paste = settings::right(header, 136., 92.).shrink2(vec2(0., 3.));
+        let caption = if self.panel.clipboard.is_some() {
+            "读取中…"
+        } else {
+            "用剪贴板"
+        };
+        if settings::button(ui, paste, caption, p.card, p.accent)
+            .on_hover_text("用剪贴板文字替换备选区，核对后再执行")
+            .clicked()
+        {
+            self.preview_clipboard(ctx);
+        }
         if editing
             && let Some(range) = egui::TextEdit::load_state(ctx, editor_id())
                 .and_then(|state| state.cursor.char_range())
                 .filter(|range| !range.is_empty())
         {
-            let keep = settings::right(header, 136., 98.).shrink2(vec2(0., 3.));
+            let keep = settings::right(header, 234., 98.).shrink2(vec2(0., 3.));
             if settings::button(ui, keep, "仅保留选中", p.selected, p.accent).clicked() {
                 self.panel.text = range.slice_str(&self.panel.text).to_owned();
+                self.panel.from_clipboard = false;
                 self.panel.editing = false;
                 self.notice = None;
-                self.on_query_changed();
+                self.refresh_actions();
                 ctx.memory_mut(|m| m.request_focus(input_id()));
                 ctx.request_repaint();
             }
         }
         let preview = Rect::from_min_max(
             pos2(label.right() + 14., header.top()),
-            pos2(edit.left() - 12., header.bottom()),
+            pos2(paste.left() - 12., header.bottom()),
         );
         let display = if editing {
             format!("{} 字符", self.panel.text.chars().count())
@@ -124,7 +184,7 @@ impl App {
             self.panel.reset(ctx);
             self.panel.editing = true;
             self.notice = None;
-            self.on_query_changed();
+            self.refresh_actions();
         } else if toggle {
             self.panel.editing = !editing;
         }
@@ -152,8 +212,9 @@ impl App {
                         .inner;
                     response.request_focus();
                     if response.changed() {
+                        self.panel.from_clipboard = false;
                         self.notice = None;
-                        self.on_query_changed();
+                        self.refresh_actions();
                         ctx.request_repaint();
                     }
                 });

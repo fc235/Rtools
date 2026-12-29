@@ -2,6 +2,8 @@
 use super::*;
 use egui::{Event, Key};
 
+mod windows_clipboard;
+
 struct Launcher {
     ctx: egui::Context,
     app: App,
@@ -79,6 +81,40 @@ impl Launcher {
         self.frame(vec![]);
     }
 
+    // Inject a delayed read without opening the user's clipboard. The test
+    // launcher has no native window, so Open::new also rejects real reads.
+    fn pending_clipboard(&mut self) -> mpsc::Sender<Option<String>> {
+        let (tx, rx) = mpsc::channel();
+        self.app.panel.clipboard = Some(rx);
+        self.app.items.clear();
+        tx
+    }
+
+    fn wait_for_preview(&mut self) {
+        let start = Instant::now();
+        while self.app.panel.clipboard.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            self.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.frame(vec![]);
+        assert_eq!(self.app.view, View::Selection);
+        assert!(self.app.plugin_task.is_none() && self.app.tr_rx.is_none());
+    }
+
+    fn wait_for_result(&mut self) -> Result<String, String> {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(12));
+            self.app.poll_workers(&self.ctx);
+            self.frame(vec![]);
+            if let Some(result) = &self.app.plugin_task.as_ref().unwrap().result {
+                return result.clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn type_text(&mut self, text: &str) {
         self.frame(vec![Event::Text(text.into())]);
     }
@@ -90,6 +126,16 @@ impl Launcher {
 
     fn click(&mut self, x: f32, y: f32) {
         self.click_button(pos2(x, y), egui::PointerButton::Primary);
+    }
+
+    fn click_label(&mut self, label: &str) {
+        let labels = rendered_text(self);
+        let pos = labels
+            .iter()
+            .find(|(s, _)| s == label)
+            .unwrap_or_else(|| panic!("missing {label} in {labels:?}"))
+            .1;
+        self.click(pos.x, pos.y);
     }
 
     fn click_button(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
@@ -589,28 +635,19 @@ fn selection_find_uses_source_and_restores_filtered_panel() {
 #[test]
 fn selection_preview_edits_and_clears_independently_of_filter() {
     let mut ui = Launcher::new();
-    let click = |ui: &mut Launcher, label: &str| {
-        let labels = rendered_text(ui);
-        let pos = labels
-            .iter()
-            .find(|(s, _)| s == label)
-            .unwrap_or_else(|| panic!("missing {label} in {labels:?}"))
-            .1;
-        ui.click(pos.x, pos.y);
-    };
     ui.app
         .show_selection(&ui.ctx, SelectionTarget::Panel, Some("Hello".into()));
     ui.frame(vec![]);
     ui.type_text("fy");
-    click(&mut ui, "编辑");
+    ui.click_label("编辑");
     ui.frame(vec![Event::Paste("\n世界".into())]);
-    click(&mut ui, "完成");
+    ui.click_label("完成");
     ui.assert_input("fy");
     assert_eq!(
         ui.app.items[0].action,
         Action::Translate("Hello\n世界".into())
     );
-    click(&mut ui, "清空");
+    ui.click_label("清空");
     assert!(ui.app.panel.text.is_empty());
     assert!(ui.app.items.is_empty());
     ui.frame(vec![Event::Paste("new text".into())]);
@@ -720,16 +757,7 @@ fn live_middle_plugin() {
     ui.type_text("大写");
     assert_eq!(ui.app.items.len(), 1);
     ui.press(Key::Enter);
-    let start = Instant::now();
-    while ui.app.plugin_task.as_ref().unwrap().result.is_none() {
-        assert!(start.elapsed() < Duration::from_secs(12));
-        ui.app.poll_workers(&ui.ctx);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        ui.app.plugin_task.as_ref().unwrap().result,
-        Some(Ok(text.to_uppercase()))
-    );
+    assert_eq!(ui.wait_for_result(), Ok(text.to_uppercase()));
     ui.press(Key::Escape);
     ui.assert_input("大写");
     assert_eq!(ui.app.panel.text, text);
@@ -917,6 +945,162 @@ fn slash_commands_only_complete_before_an_exact_match_and_never_run_while_typing
 }
 
 #[test]
+fn empty_text_command_previews_for_the_exact_plugin_without_executing() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let path = dir.path().join("text-tools/plugin.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["commands"].as_array_mut().unwrap().insert(
+        0,
+        serde_json::json!({"keyword":"upper2","title":"另一个命令"}),
+    );
+    std::fs::write(path, manifest.to_string()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
+    ui.app.store.enabled_plugins = ui
+        .app
+        .plugins
+        .catalog
+        .toggle("text-tools", &Default::default())
+        .unwrap();
+    ui.type_text("/UP");
+    ui.press(Key::ArrowDown); // /upper2 precedes /upper in this fixture
+    ui.frame(vec![keystroke(Key::Enter)[0].clone()]);
+    ui.frame(keystroke(Key::Enter).into());
+    ui.assert_input("/upper ");
+    assert_eq!(ui.app.view, View::Apps);
+    assert!(ui.app.panel.clipboard.is_none());
+    assert!(
+        rendered_text(&mut ui)
+            .iter()
+            .any(|(s, _)| s.contains("预览剪贴板"))
+    );
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.view, View::Selection);
+    assert_eq!(ui.app.query, "/upper");
+    assert!(ui.app.panel.editing);
+    assert!(ui.app.plugin_task.is_none());
+    assert!(ui.app.tr_rx.is_none());
+    assert!(ui.app.panel.text.is_empty());
+    assert!(ui.app.items.is_empty());
+    ui.frame(vec![Event::Paste("  /lower 中\nquit  ".into())]);
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.items.len(), 1);
+    assert!(
+        matches!(&ui.app.items[0].action, Action::RunPlugin { keyword, input, .. }
+        if keyword == "upper" && input == "  /lower 中\nquit  ")
+    );
+    assert!(ui.app.plugin_task.is_none());
+    ui.press(Key::Escape);
+    ui.press(Key::Escape);
+    ui.type_text("/upper2");
+    assert!(matches!(&ui.app.items[0].action, Action::RunPlugin { input, .. } if input.is_empty()));
+    ui.press(Key::Escape);
+    ui.type_text("/UPPER   ");
+    assert!(matches!(&ui.app.items[0].action, Action::RunPlugin { input, .. } if input == "  "));
+}
+
+#[test]
+fn replacing_the_source_keeps_the_chosen_panel_action() {
+    let mut ui = Launcher::new();
+    ui.app
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some("original".into()));
+    ui.frame(vec![]);
+    ui.press(Key::ArrowDown);
+    assert_eq!(ui.app.items[ui.app.selected].action, Action::Find);
+    ui.click_label("用剪贴板");
+    ui.wait_for_preview();
+    assert_eq!(ui.app.panel.text, "original");
+    assert_eq!(ui.app.items[ui.app.selected].action, Action::Find);
+    let pending = ui.pending_clipboard();
+    ui.app.hide_on_blur(&ui.ctx);
+    assert!(pending.send(Some("stale".into())).is_err());
+    ui.app.show(&ui.ctx);
+    ui.frame(vec![]);
+    assert_eq!(ui.app.items[ui.app.selected].action, Action::Find);
+    ui.pending_clipboard()
+        .send(Some("replacement".into()))
+        .unwrap();
+    ui.app.refresh(); // An index update while the actions are hidden.
+    ui.wait_for_preview();
+    assert_eq!(ui.app.items[ui.app.selected].action, Action::Find);
+    ui.click_label("编辑");
+    ui.type_text("!");
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.items[ui.app.selected].action, Action::Find);
+    assert_eq!(ui.app.panel.text, "replacement!");
+    ui.click_label("清空");
+    assert!(ui.app.items.is_empty());
+    ui.type_text("rewritten");
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.items[ui.app.selected].action, Action::Find);
+    ui.press(Key::Enter);
+    assert_eq!(ui.app.view, View::Files);
+    ui.assert_input("rewritten");
+}
+
+#[test]
+fn clipboard_preview_preserves_the_filter_and_discards_stale_reads() {
+    let mut ui = Launcher::new();
+    ui.app
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some("original".into()));
+    ui.frame(vec![]);
+    ui.type_text("find");
+    ui.click_label("用剪贴板");
+    ui.wait_for_preview();
+    assert!(ui.app.notice.as_ref().unwrap().0.contains("未读到"));
+    assert_eq!(ui.app.panel.text, "original");
+    let text = "  /lower 中🙂\r\nquit  ";
+    ui.pending_clipboard().send(Some(text.into())).unwrap();
+    ui.press(Key::Enter); // a key delivered before the preview cannot execute it
+    ui.assert_input("find");
+    assert_eq!(ui.app.panel.text, text);
+    assert_eq!(ui.app.items[0].action, Action::Find);
+    assert!(rendered_text(&mut ui).iter().any(|(s, _)| s == "剪贴板"));
+    assert!(ui.app.plugin_task.is_none() && ui.app.tr_rx.is_none());
+    let late = ui.pending_clipboard();
+    ui.type_text("x");
+    assert!(late.send(Some("stale".into())).is_err());
+    let hidden = ui.pending_clipboard();
+    ui.app.hide_on_blur(&ui.ctx);
+    assert!(hidden.send(Some("stale".into())).is_err());
+    ui.app.show(&ui.ctx);
+    assert_eq!(ui.app.panel.text, text);
+}
+
+#[test]
+#[ignore = "runs the approved example with a simulated clipboard reply"]
+fn live_plugin_clipboard_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    plugins::install_example(dir.path()).unwrap();
+    let mut ui = Launcher::new();
+    ui.app.plugins.catalog = plugins::Catalog::load(dir.path());
+    ui.app.store.enabled_plugins = ui
+        .app
+        .plugins
+        .catalog
+        .toggle("text-tools", &Default::default())
+        .unwrap();
+    ui.type_text("/upper");
+    assert!(ui.app.panel.clipboard.is_none());
+    ui.frame(vec![keystroke(Key::Enter)[0].clone()]);
+    let text = "  /lower 中🙂\r\nquit  ";
+    ui.pending_clipboard().send(Some(text.into())).unwrap();
+    ui.frame(vec![]);
+    ui.frame(vec![]);
+    ui.assert_input("/upper");
+    assert_eq!(ui.app.panel.text, text);
+    ui.frame(keystroke(Key::Enter).into());
+    assert!(ui.app.plugin_task.is_none() && ui.app.tr_rx.is_none());
+    ui.press(Key::Enter);
+    assert_eq!(ui.wait_for_result(), Ok(text.to_uppercase()));
+    ui.press(Key::Escape);
+    ui.assert_input("/upper");
+    assert_eq!(ui.app.panel.text, text);
+}
+
+#[test]
 fn slash_shows_no_stale_action_while_a_reload_is_in_progress() {
     let dir = tempfile::tempdir().unwrap();
     plugins::install_example(dir.path()).unwrap();
@@ -946,17 +1130,7 @@ fn live_plugin_search_result_and_cancellation() {
         .unwrap();
     ui.type_text("/lower QUIT");
     ui.press(Key::Enter);
-    let start = Instant::now();
-    while ui.app.plugin_task.as_ref().unwrap().result.is_none() {
-        assert!(start.elapsed() < Duration::from_secs(12));
-        ui.app.poll_workers(&ui.ctx);
-        ui.frame(vec![]);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        ui.app.plugin_task.as_ref().unwrap().result,
-        Some(Ok("quit".into()))
-    );
+    assert_eq!(ui.wait_for_result(), Ok("quit".into()));
     let ctrl_enter = keystroke(Key::Enter).map(|mut event| {
         if let Event::Key { modifiers, .. } = &mut event {
             modifiers.ctrl = true;
@@ -995,6 +1169,120 @@ fn live_plugin_search_result_and_cancellation() {
     ui.app.hide(&ui.ctx);
     assert!(ui.app.plugin_task.is_none());
     assert!(!ui.app.visible);
+}
+
+#[test]
+fn settings_show_the_installed_version_and_manual_update_button() {
+    let mut ui = Launcher::new();
+    assert!(matches!(ui.app.update, update::Check::Idle));
+    ui.app.open_settings(&ui.ctx);
+    let labels = rendered_text(&mut ui);
+    assert!(matches!(ui.app.update, update::Check::Idle));
+    assert!(labels.iter().any(|(s, _)| s == "检查更新"));
+    assert!(
+        labels
+            .iter()
+            .any(|(s, _)| s.contains(env!("CARGO_PKG_VERSION")))
+    );
+    assert!(!ui.app.settings.modified(&ui.app.store));
+    ui.press(Key::Escape);
+    ui.assert_input("");
+}
+
+#[test]
+fn update_results_preserve_settings_and_only_open_github_on_click() {
+    use update::Check;
+    let mut ui = Launcher::new();
+    ui.app.open_settings(&ui.ctx);
+    ui.app.settings.shortcuts.hold_ms = 950;
+    let (tx, rx) = mpsc::channel();
+    ui.app.update = Check::Checking(rx);
+    ui.app.hide_on_blur(&ui.ctx);
+    ui.app
+        .sender
+        .send(Signal::Tray(tray::Command::CheckUpdate))
+        .unwrap();
+    ui.focus_frame(true, Default::default());
+    assert_eq!(ui.app.view, View::Settings);
+    assert!(rendered_text(&mut ui).iter().any(|(s, _)| s == "检查中…"));
+    // The second request must not have replaced our pending worker.
+    tx.send(Ok(semver::Version::new(99, 0, 0))).unwrap();
+    ui.app.poll_workers(&ui.ctx);
+    assert!(ui.frame_commands(vec![]).is_empty());
+    let labels = rendered_text(&mut ui);
+    assert!(labels.iter().any(|(s, _)| s == "发现新版 v99.0.0"));
+    let pos = labels.iter().find(|(s, _)| s == "前往下载").unwrap().1;
+    ui.frame(vec![Event::PointerMoved(pos)]);
+    let click = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    assert!(ui.frame_commands(vec![click(true)]).is_empty());
+    let commands = ui.frame_commands(vec![click(false)]);
+    assert!(matches!(&commands[..], [egui::OutputCommand::OpenUrl(url)]
+        if url.url == "https://github.com/fc235/Rtools/releases/latest"));
+    assert_eq!(ui.app.settings.shortcuts.hold_ms, 950);
+    assert_eq!(ui.app.store.shortcuts.hold_ms, 500);
+
+    let (tx, rx) = mpsc::channel();
+    ui.app.update = Check::Checking(rx);
+    drop(tx);
+    ui.app.poll_workers(&ui.ctx);
+    let labels = rendered_text(&mut ui);
+    assert!(labels.iter().any(|(s, _)| s == "查看发布页"));
+    assert!(labels.iter().any(|(s, _)| s == "检查更新"));
+    assert!(matches!(ui.app.update, Check::Failed(_)));
+    ui.app.update = Check::Current;
+    let labels = rendered_text(&mut ui);
+    assert!(labels.iter().any(|(s, _)| s == "已是最新版本"));
+    assert!(!labels.iter().any(|(s, _)| s == "前往下载"));
+    ui.press(Key::Escape);
+    ui.assert_input("");
+}
+
+#[test]
+#[ignore = "queries the public rtools GitHub release API"]
+fn live_update_check() {
+    use update::Check;
+    let mut ui = Launcher::new();
+    ui.type_text("检查更新");
+    assert!(matches!(ui.app.update, Check::Idle));
+    ui.press(Key::Enter);
+    let verify = |ui: &mut Launcher| {
+        assert_eq!(ui.app.view, View::Settings);
+        assert!(matches!(ui.app.update, Check::Checking(_)));
+        let start = Instant::now();
+        while matches!(ui.app.update, Check::Checking(_)) {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            ui.app.poll_workers(&ui.ctx);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let labels = rendered_text(ui);
+        let status = match &ui.app.update {
+            Check::Current => "已是最新版本".to_string(),
+            Check::Ahead(v) => format!("高于最新正式版 v{v}"),
+            Check::Available(v) => format!("发现新版 v{v}"),
+            Check::Failed(error) => panic!("{error}"),
+            _ => unreachable!(),
+        };
+        println!("rtools v{} · {status}", env!("CARGO_PKG_VERSION"));
+        assert!(labels.iter().any(|(s, _)| s == &status));
+        assert!(!ui.app.settings.modified(&ui.app.store));
+    };
+    verify(&mut ui);
+    ui.app.update = Check::Failed("检查超时，请重试");
+    ui.click_label("检查更新");
+    verify(&mut ui);
+    ui.app.hide(&ui.ctx);
+    ui.app
+        .sender
+        .send(Signal::Tray(tray::Command::CheckUpdate))
+        .unwrap();
+    ui.app.handle_signals(&ui.ctx);
+    assert!(ui.app.visible);
+    verify(&mut ui);
 }
 
 #[test]

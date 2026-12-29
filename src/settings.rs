@@ -4,6 +4,7 @@ use super::{
     platform::startup,
     store::{HomeMode, Shortcuts, Store},
     theme::{self, Palette, glyph},
+    update::{self, Check},
 };
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, pos2, vec2};
 use global_hotkey::hotkey::HotKey;
@@ -236,11 +237,6 @@ impl App {
         }
         let p = self.palette;
         let header = row(ui, 54.);
-        super::panel_drag(
-            ui,
-            "settings",
-            Rect::from_min_max(header.min + vec2(26., 0.), header.max - vec2(194., 0.)),
-        );
         let back = ui
             .place(
                 Rect::from_center_size(header.left_center() + vec2(6., 0.), vec2(32., 32.)),
@@ -259,6 +255,7 @@ impl App {
             theme::bold(17.),
             p.text,
         );
+        self.update_header(ui, header);
         ui.painter().text(
             header.right_center(),
             Align2::RIGHT_CENTER,
@@ -445,6 +442,77 @@ impl App {
         {
             self.settings.error = Some(err);
             ctx.request_repaint();
+        }
+    }
+
+    fn update_header(&mut self, ui: &mut egui::Ui, header: Rect) {
+        let p = self.palette;
+        let check = right(header, 198., 96.);
+        let (status, link) = match &self.update {
+            Check::Idle | Check::Checking(_) => (String::new(), None),
+            Check::Current => ("已是最新版本".into(), None),
+            Check::Ahead(v) => (format!("高于最新正式版 v{v}"), None),
+            Check::Available(v) => (format!("发现新版 v{v}"), Some("前往下载")),
+            Check::Failed(message) => (message.to_string(), Some("查看发布页")),
+        };
+        let end = if let Some(title) = link {
+            let rect = right(header, 302., 94.);
+            if button(ui, rect, title, p.selected, p.accent)
+                .on_hover_text("在浏览器打开 rtools 的 GitHub 发布页")
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(update::RELEASES));
+            }
+            rect.left()
+        } else {
+            check.left()
+        };
+        super::panel_drag(
+            ui,
+            "settings",
+            Rect::from_min_max(header.min + vec2(26., 0.), pos2(end - 4., header.bottom())),
+        );
+        let version = ui.painter().text(
+            header.left_center() + vec2(80., 0.),
+            Align2::LEFT_CENTER,
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            FontId::proportional(13.),
+            p.subtext,
+        );
+        if !status.is_empty() {
+            let start = version.right_center() + vec2(16., 0.);
+            let color = if matches!(self.update, Check::Available(_)) {
+                p.accent
+            } else {
+                p.subtext
+            };
+            let line = super::text_galley(
+                ui.painter(),
+                &status,
+                FontId::proportional(13.),
+                color,
+                (end - start.x - 8.).max(0.),
+            );
+            ui.painter()
+                .galley(start - vec2(0., line.size().y / 2.), line, color);
+        }
+        if matches!(self.update, Check::Checking(_)) {
+            egui::Spinner::new().color(p.accent).paint_at(
+                ui,
+                Rect::from_center_size(check.left_center() + vec2(13., 0.), vec2(14., 14.)),
+            );
+            ui.painter().text(
+                check.center() + vec2(8., 0.),
+                Align2::CENTER_CENTER,
+                "检查中…",
+                theme::bold(13.),
+                p.subtext,
+            );
+        } else if button(ui, check, "检查更新", p.chip, p.text)
+            .on_hover_text("在 GitHub 检查 rtools 最新正式版，不会自动下载或安装")
+            .clicked()
+        {
+            self.update.start(ui.ctx());
         }
     }
 }

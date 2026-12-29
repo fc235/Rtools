@@ -1,5 +1,5 @@
-//! A short-lived, in-memory snapshot for the Ctrl+C fallback. Never use the
-//! original clipboard text as the selection or keep a live OLE proxy to it.
+//! Clipboard previews are explicit and read-only. The Ctrl+C fallback has a
+//! separate snapshot and never treats the original clipboard as the selection.
 
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -185,11 +185,27 @@ fn is_our_copy(before: u32, after: u32, writer: u32, source: u32) -> bool {
     after != 0 && after != before && writer != 0 && writer == source
 }
 
-/// Read just the new CF_UNICODETEXT under the existing clipboard lock. Bound
+/// Only called for a user-requested preview. A concurrent selection capture
+/// may be temporarily replacing the clipboard with an editor's selection.
+pub fn clipboard_text(owner: isize) -> Option<String> {
+    let _open = Open::new(owner as HWND)?;
+    if super::BUSY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    unicode_text().and_then(super::captured_text)
+}
+
+/// Read just CF_UNICODETEXT under the existing clipboard lock. Bound
 /// both the memory scan and the UTF-16 conversion, and require a terminator.
 fn unicode_text() -> Option<String> {
+    let data = unsafe { GetClipboardData(CF_UNICODETEXT.into()) };
+    // SAFETY: the caller holds the clipboard open until this read finishes.
+    unsafe { read_unicode_handle(data) }
+}
+
+/// The handle must remain valid until the text has been copied.
+unsafe fn read_unicode_handle(data: HANDLE) -> Option<String> {
     unsafe {
-        let data = GetClipboardData(CF_UNICODETEXT.into());
         if data.is_null() {
             return None;
         }

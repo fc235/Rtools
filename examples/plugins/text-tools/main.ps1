@@ -5,7 +5,7 @@ $request = $reader.ReadToEnd() | ConvertFrom-Json
 $text = [string]$request.input
 
 if ($text.Length -eq 0) {
-    $response = @{ error = "请输入文字，例如 /$($request.command) Hello" }
+    $response = @{ error = "请输入文字，例如 /$($request.command) Hello，或选中文字后长按中键选择此命令" }
 } else {
     $response = switch ($request.command) {
         'upper'  { @{ text = $text.ToUpperInvariant() } }

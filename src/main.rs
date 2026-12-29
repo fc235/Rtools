@@ -16,6 +16,7 @@ mod settings;
 mod store;
 mod theme;
 mod translate;
+mod update;
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, TextureHandle, pos2, vec2};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
@@ -175,6 +176,7 @@ struct App {
     middle: Option<mpsc::Sender<middle::Config>>,
     recent: Option<selection::Recent>,
     settings: settings::Draft,
+    update: update::Check,
     show_label: String,
     translate_label: String,
     notice: Option<(String, Instant)>,
@@ -322,6 +324,7 @@ impl App {
             middle: None,
             recent: None,
             settings: Default::default(),
+            update: Default::default(),
             show_label: String::new(),
             translate_label: String::new(),
             notice: None,
@@ -378,17 +381,14 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        let old_selection = self
-            .items
-            .get(self.selected)
-            .map(|item| item.action.clone());
-        self.items = match self.view {
+        let items = match self.view {
             View::Apps | View::Selection
                 if self.plugin_task.is_some()
                     || (self.plugins.loading() && self.plugin_query()) =>
             {
                 Vec::new()
             }
+            View::Selection if self.panel.clipboard.is_some() => Vec::new(),
             View::Selection => results::selection_items(
                 &self.panel.text,
                 &self.query,
@@ -404,19 +404,31 @@ impl App {
             View::Files => results::file_items(self.files.hits(), self.file_options.sort),
             View::Result(_) | View::Translate | View::Settings => Vec::new(),
         };
-        self.selected = if self.selected == 0 {
-            0
-        } else {
-            self.items
-                .iter()
-                .position(|i| Some(&i.action) == old_selection.as_ref())
-                .unwrap_or_default()
-        };
+        if self.view == View::Selection {
+            // Changing the source doesn't reorder the filtered actions. Keep
+            // the chosen row while a read, an empty editor or a running plugin
+            // hides it. Row zero could send the text to online translation.
+            if !items.is_empty() && self.selected >= items.len() {
+                self.selected = 0;
+            }
+        } else if self.selected != 0 {
+            self.selected = self
+                .items
+                .get(self.selected)
+                .and_then(|old| items.iter().position(|item| item.action == old.action))
+                .unwrap_or_default();
+        }
+        self.items = items;
     }
 
     fn on_query_changed(&mut self) {
-        self.plugin_task = None;
         self.selected = 0;
+        self.refresh_actions();
+    }
+
+    fn refresh_actions(&mut self) {
+        self.panel.clipboard = None;
+        self.plugin_task = None;
         self.scroll_to_selected = true;
         self.files = if self.view == View::Files {
             Files::for_query(&self.query, self.file_options)
@@ -490,6 +502,7 @@ impl App {
     }
 
     fn conceal(&mut self, ctx: &egui::Context) {
+        self.panel.clipboard = None;
         self.deferred_input.clear();
         self.composing = false;
         self.visible = false;
@@ -522,6 +535,7 @@ impl App {
     }
 
     fn start_translation(&mut self, ctx: &egui::Context, text: String) {
+        self.panel.clipboard = None;
         if self.view == View::Selection {
             self.panel.remember_filter(&self.query);
         }
@@ -599,11 +613,21 @@ impl App {
             Action::UseResult(answer) => self.set_query(ctx, View::Result(Kind::Calc), answer),
             Action::Translate(text) => self.start_translation(ctx, text),
             Action::Settings => self.open_settings(ctx),
+            Action::CheckUpdate => {
+                self.open_settings(ctx);
+                self.update.start(ctx);
+            }
             Action::Plugins => {
                 self.open_settings(ctx);
                 self.settings.page = settings::Page::PluginsOnly;
             }
             Action::CompletePlugin(command) => self.set_query(ctx, View::Apps, command),
+            Action::PreviewClipboard(command) => {
+                self.panel.reset(ctx);
+                self.panel.editing = true;
+                self.set_query(ctx, View::Selection, command);
+                self.preview_clipboard(ctx);
+            }
             Action::RunPlugin { id, keyword, input } => {
                 self.panel.editing = false;
                 match self.plugins.catalog.start(
@@ -750,12 +774,15 @@ impl App {
                     }
                 }
                 Signal::Activate | Signal::Tray(tray::Command::Show) => self.show(ctx),
-                Signal::Tray(tray::Command::Settings) => {
+                Signal::Tray(command @ (tray::Command::Settings | tray::Command::CheckUpdate)) => {
                     self.show(ctx);
                     if self.view == View::Settings {
                         self.settings.page = settings::Page::General;
                     } else {
                         self.open_settings(ctx);
+                    }
+                    if matches!(command, tray::Command::CheckUpdate) {
+                        self.update.start(ctx);
                     }
                 }
                 Signal::Tray(tray::Command::Quit) => {
@@ -791,6 +818,7 @@ impl App {
     }
 
     fn poll_workers(&mut self, ctx: &egui::Context) {
+        self.update.poll();
         let now = Instant::now();
         if now >= self.hotkey_retry_at {
             self.hotkey_retry_at = now + Duration::from_secs(1);
@@ -1004,6 +1032,8 @@ impl eframe::App for App {
                 View::Settings => self.settings_view(ui, &ctx),
             }
         });
+        // Consume the opening keystroke before making preview actions available.
+        self.poll_clipboard(&ctx);
         self.paint_drop_target(ui);
         // Fit the window to its content.
         let h = content.response.rect.height().ceil().max(INPUT_H);
@@ -1044,6 +1074,17 @@ impl App {
     }
 
     fn search_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        const DIGITS: [egui::Key; 9] = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ];
         let p = self.palette;
         let none = egui::Modifiers::NONE;
         let editing = self.view == View::Selection && self.panel.editing;
@@ -1053,6 +1094,13 @@ impl App {
         let (esc, enter, ctrl_enter, up, down, tab) = ctx.input_mut(|i| {
             if composing {
                 return (false, false, false, false, false, false);
+            }
+            // A held shortcut must not advance from completion to preview to execution.
+            if self.plugin_query() || (self.view == View::Selection && !editing) {
+                i.events.retain(|e| !matches!(e,
+                    egui::Event::Key { key, modifiers, pressed: true, repeat: true, .. }
+                    if *key == egui::Key::Enter || (modifiers.alt && DIGITS.contains(key))
+                ));
             }
             let newline = editing && i.events.iter().any(|event| {
                 matches!(event, egui::Event::Key { key: egui::Key::Enter, modifiers, pressed: true, .. } if modifiers.shift)
@@ -1071,7 +1119,7 @@ impl App {
         if esc && !finish_edit {
             if self.plugin_task.is_some() {
                 self.notice = None;
-                self.on_query_changed();
+                self.refresh_actions();
                 self.focus_input = true;
             } else if self.view == View::Selection && !self.query.is_empty() {
                 self.set_query(ctx, View::Selection, String::new());
@@ -1114,18 +1162,7 @@ impl App {
             return;
         }
         let mut chosen = None;
-        let digits = [
-            egui::Key::Num1,
-            egui::Key::Num2,
-            egui::Key::Num3,
-            egui::Key::Num4,
-            egui::Key::Num5,
-            egui::Key::Num6,
-            egui::Key::Num7,
-            egui::Key::Num8,
-            egui::Key::Num9,
-        ];
-        for (i, key) in digits.into_iter().enumerate() {
+        for (i, key) in DIGITS.into_iter().enumerate() {
             if !editing
                 && !composing
                 && ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::ALT, key))
@@ -1325,9 +1362,10 @@ impl App {
 
         self.draw_search_footer(ui);
 
-        if let Some((item, reveal)) =
-            chosen.and_then(|(i, reveal)| self.items.get(i).cloned().map(|it| (it, reveal)))
+        if let Some((i, reveal)) = chosen
+            && let Some(item) = self.items.get(i).cloned()
         {
+            self.selected = i;
             self.run(ctx, item, reveal);
         }
     }
@@ -1338,6 +1376,7 @@ impl App {
         let at = pos2(bar.right() - 22.0, bar.center().y);
         let label = match self.view {
             View::Files => "文件搜索",
+            View::Selection if self.panel.from_clipboard => "剪贴板",
             View::Selection => "选中内容",
             View::Result(Kind::Plugin) => "插件结果",
             View::Result(_) => "继续计算",
@@ -1374,7 +1413,9 @@ impl App {
         let p = &self.palette;
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
         let msg = if self.view == View::Selection {
-            if self.plugins.loading() {
+            if self.panel.clipboard.is_some() {
+                "正在读取剪贴板…"
+            } else if self.plugins.loading() {
                 "正在加载插件…"
             } else {
                 "没有匹配的操作，按 Esc 清除筛选"
@@ -1459,8 +1500,10 @@ impl App {
                 Action::UseResult(_) => return, // The result row has its own Enter hint.
                 Action::Translate(_) => "翻译",
                 Action::Settings => "打开设置",
+                Action::CheckUpdate => "检查更新",
                 Action::Plugins => "管理插件",
                 Action::CompletePlugin(_) => "补全命令",
+                Action::PreviewClipboard(_) => "预览剪贴板",
                 Action::RunPlugin { .. } => "运行插件",
                 Action::Reindex | Action::Quit => "执行",
                 _ => "打开",

@@ -31,6 +31,7 @@
 | 从桌面或资源管理器把应用拖到首页 | 加入本地应用列表，立即可搜索。支持一次拖入多个程序、快捷方式或文件夹。 |
 | 粘贴程序完整路径，例如 `"D:\我的工具\启动 服务.cmd"` | 无需等待索引，按回车直接打开；Ctrl+Enter 定位到文件。 |
 | 输入 `设置` 或 `settings` 并回车 | 修改全局快捷键、中键长按时长、本地应用目录、开机启动，或进入插件管理。也可以按 Ctrl+, 或点击输入框右侧的热键标签。 |
+| 输入 `检查更新` 或 `checkupdate` 并回车 | 在设置页查看当前版本并检查 GitHub 上的最新正式版。 |
 | 输入 `插件` 或 `plugins` 并回车 | 管理本地插件。输入 `/` 查看已启用的命令，例如 `/upper hello`。 |
 | 输入 `find`，按回车 | 进入文件搜索，可选分类或输入文件名、路径、Everything 查询表达式。点排序字段切换顺序，回车打开。打开结果后窗口会保留当前搜索 30 秒，期间再次唤起可继续查看，Esc 返回首页。 |
 | 输入 `12+8` | 实时显示 `20`。回车将 `20` 放回输入框，光标留在末尾；追加 `*5` 并回车得到 `100`。不复制、不隐藏窗口。 |
@@ -45,12 +46,14 @@
 
 - **筛选操作**　输入「翻译」、`find`、插件名称或命令关键词（如 `upper`）。按 ↑ / ↓ 选择，回车执行，或直接点击。筛选词不会替换原文，选中的 `quit`、`/upper` 等也只作为文字处理。
 - **编辑原文**　点击预览或「编辑」可展开全文。Shift+Enter 换行，Enter 完成编辑并返回筛选框。点击「清空」可重新输入或粘贴。没有读到选区时会自动进入编辑状态。
+- **用剪贴板**　点击「用剪贴板」可把当前剪贴板文字放进备选区。替换或编辑原文时，筛选词和高亮的操作都会保留。核对后按回车执行。读取失败、纯空白或超过 16,384 个字符时保留原文。没有选区时不会自动取用剪贴板里的旧内容。
 - **执行操作**　未筛选时第一项是中英翻译，第二项是搜索本地文件，其后是已启用的插件。文件搜索会把多行内容合并为一行，插件接收保留换行和空格的原文。网页搜索可由插件提供。
-- **返回面板**　从面板进入文件搜索后，按 Esc 返回；在翻译页按 Backspace 返回；在插件结果页按 Esc 返回。备选区和筛选词都会保留。在筛选框按 Esc 清除筛选，再按 Esc 返回首页。
+- **返回面板**　从面板进入文件搜索后按 Esc 返回，在翻译页按 Backspace 返回。插件结果页按 Esc 返回时，刚才运行的命令仍会高亮。备选区和筛选词都会保留。在筛选框按 Esc 清除筛选，再按 Esc 返回首页。
 
 ## 设置
 
-- 「显示系统托盘图标」默认开启。左键单击 Windows 右下角的 rtools 图标可唤起面板，右键可打开设置或选择「退出 rtools」。图标可能在任务栏的「显示隐藏的图标」里。关闭开关并点击「保存并生效」只会隐藏图标，仍可用快捷键唤起面板，输入 `quit` 退出。
+- **检查更新**　点击设置页顶部的「检查更新」，或在托盘右键菜单中选择同名选项。仅在手动检查时向 GitHub 查询正式版，不发送搜索内容、选区、剪贴板或设置。发现新版后，点击「前往下载」在浏览器打开发布页。检查失败时可重试或点击「查看发布页」。程序不会自动下载或安装。
+- 「显示系统托盘图标」默认开启。左键单击 Windows 右下角的 rtools 图标可唤起面板，右键可打开设置、检查更新或退出。图标可能在任务栏的「显示隐藏的图标」里。关闭开关并点击「保存并生效」只会隐藏图标，仍可用快捷键唤起面板，输入 `quit` 退出。
 - 「开机启动」默认关闭。打开开关并点击「保存并生效」后，当前用户下次登录 Windows 时，rtools 会在后台运行。按唤起快捷键或再次打开程序即可显示面板。关闭开关并保存可移除启动项。移动程序前请先关闭此选项，在新位置重新开启。
 - 在「全局快捷键」中点击按键框后，按下新组合，例如 Ctrl+Shift+U。支持 Ctrl 或 Alt 搭配其他键，也可以单独使用功能键。Esc 取消录制，再按一次返回首页。
 - 「长按鼠标中键打开面板」和「键盘划词翻译」可以独立开关。中键长按时长可调至 250–1500 毫秒。在当前窗口内按住滚轮，达到时长只触发一次。明显拖动或切换窗口会取消本次操作。短按仍由原应用处理。
@@ -64,11 +67,15 @@
 ## 插件
 
 1. 输入 `插件` 回车，或打开「设置 → 插件管理」。点击「添加示例」，再启用「文本工具」。
-2. 返回首页，输入 `/upper hello` 并回车得到 `HELLO`。再按回车把单行结果放回输入框；Ctrl+Enter 复制结果。也可用 `/lower` 和 `/length`。
-3. 输入 `/` 列出命令。只输入前缀时回车补全，例如 `/up` → `/upper `，不会运行。运行中按 Esc 取消，查看结果时按 Esc 返回原命令，修改输入或隐藏窗口也会取消任务。
+2. 选中 `Hello 世界` 后长按中键，选「转为大写」得到 `HELLO 世界`。也可以在首页输入 `/upper Hello 世界` 直接运行，或使用 `/lower` 和 `/length`。
+3. 处理剪贴板时，复制文字，在首页输入 `/upper`。提示「预览剪贴板」时，第一次回车把文字放入备选区，确认后再按回车运行。也可在中键面板点「用剪贴板」。Ctrl+Enter 复制插件结果，回车可将单行短结果放回输入框。
 4. 添加新插件：点击「打开插件目录」，把含 `plugin.json` 及入口文件的**整个文件夹**放进 `%APPDATA%\rtools\plugins`，回到插件管理点「重新加载」，确认来源后启用。不需要重编译或重启 rtools。停用保留文件；卸载时先停用，再移走该文件夹并重新加载。
 
-新插件默认停用，开关立即保存，和普通设置的草稿分开。插件以当前用户权限运行，**不是沙箱**。请只启用可信代码。可在首页输入 `/` 前缀，或在中键面板里直接选择命令。普通应用搜索、文件搜索和计算不调用插件。
+输入 `/` 列出命令。只输入前缀时回车补全，例如 `/up` → `/upper `，不会运行。运行中按 Esc 取消，查看结果时按 Esc 返回，修改输入或隐藏窗口也会取消任务。
+
+从 v0.4.0 开始，插件命令可选择开启剪贴板预览。已安装的旧示例不会自动更新，仍可从中键面板使用剪贴板。要让首页的 `/upper` 支持预览，可备份旧目录，用新版 [text-tools](examples/plugins/text-tools) 替换后重新加载并启用。
+
+新插件默认停用，开关立即保存，和普通设置的草稿分开。插件以当前用户权限运行，**不是沙箱**。请只启用可信代码。普通应用搜索、文件搜索和计算不调用插件。
 
 开发新插件可从 [独立模板仓库及开发指南](https://github.com/fc235/rtools-plugin-template) 开始，也可参考 [插件协议](docs/plugins.md) 和 [文本工具示例](examples/plugins/text-tools)。支持 Windows PowerShell 脚本和独立 EXE，使用标准输入输出交换 UTF-8 JSON。
 
@@ -124,13 +131,36 @@ cargo test --locked live_launch_local_fixtures -- --ignored
 cargo test --locked live_plain_space -- --ignored
 cargo test --locked live_hotkey_rebind -- --ignored
 cargo test --locked live_tray -- --ignored
+cargo test --locked live_update_check -- --ignored --nocapture
 cargo test --locked live_save_settings -- --ignored
 cargo test --locked live_middle -- --ignored --test-threads=1
 cargo test --locked live_native_copy -- --ignored
 cargo test --locked live_chromium_message -- --ignored
 cargo test --locked live_plugin_search -- --ignored
+cargo test --locked live_plugin_clipboard_preview -- --ignored
+cargo test --locked live_plugin_windows_clipboard -- --ignored --test-threads=1
 cargo test --locked plugins::tests -- --ignored
 cargo test --locked live_translate -- --ignored
 ```
 
 启动集成测试仅运行临时创建的无害程序和脚本。快捷键测试短暂注册高位功能键组合，设置保存测试使用隔离的临时配置。中键和原生复制集成测试会短暂聚焦原生测试控件，使用并恢复剪贴板，对照中键和翻译快捷键读取的文字，并在临时目录中运行示例插件。Chromium 选区测试需要安装 Chrome，会使用临时配置打开拦截复制的本地测试页，验证选区读取、选区消失后的一次性恢复和按坐标取词。
+
+`live_update_check` 会从首页命令、设置按钮和托盘命令分别请求 GitHub 公开发布信息，检查界面显示的版本状态。测试不打开浏览器，也不下载安装包。
+
+### 验证插件剪贴板预览
+
+`live_plugin_windows_clipboard` 在子进程中使用非交互窗口站和临时配置。它用 Windows 编辑框复制两行文字，通过主程序的搜索框和操作面板运行内置 `/upper`，还会检查原生选区、手动替换、空剪贴板和 Esc 返回。无法隔离或该窗口站的剪贴板已被占用时，测试会失败，不会改用桌面剪贴板。
+
+要测试独立模板的 `/oneline`，将下面的路径改为已检查过的模板目录。测试会复制清单和脚本，在当前用户权限下运行 `main.ps1`。
+
+```powershell
+$previous = $env:RTOOLS_TEST_TEMPLATE
+try {
+    $env:RTOOLS_TEST_TEMPLATE = (Resolve-Path -LiteralPath '..\rtools-plugin-template' -ErrorAction Stop).Path
+    cargo test --locked live_plugin_windows_clipboard -- --ignored --test-threads=1
+} finally {
+    $env:RTOOLS_TEST_TEMPLATE = $previous
+}
+```
+
+测试通过窗口句柄读取选区，再交给中键面板。要复核长按手势和焦点切换，请在独立的交互式 Windows 会话中启动新版程序，启用模板，在编辑器里选中两行文字并长按中键。确认面板只显示选中部分，选择「合并为一行」后再按 Esc 检查原文和高亮项。

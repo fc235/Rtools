@@ -2,7 +2,7 @@
 
 use crate::calc;
 use crate::platform::everything::{Hit, Sort};
-use crate::plugins::{Catalog, Command, Plugin};
+use crate::plugins::{Catalog, Command, OnEmpty, Plugin};
 use crate::search::Index;
 use crate::store::Store;
 use crate::theme::glyph;
@@ -17,8 +17,10 @@ pub enum Action {
     OpenUrl(String),
     Translate(String),
     Settings,
+    CheckUpdate,
     Plugins,
     CompletePlugin(String),
+    PreviewClipboard(String),
     RunPlugin {
         id: String,
         keyword: String,
@@ -190,6 +192,16 @@ pub fn build(query: &str, index: Option<&Index>, store: &Store, plugins: &Catalo
             Action::Plugins,
             glyph::PLUGIN,
         )),
+        "检查更新" | "checkupdate" => Some((
+            "检查更新",
+            concat!(
+                "当前版本 v",
+                env!("CARGO_PKG_VERSION"),
+                " · 从 GitHub 检查正式版"
+            ),
+            Action::CheckUpdate,
+            glyph::REFRESH,
+        )),
         "find" => Some((
             "搜索文件和文件夹",
             "Everything",
@@ -233,7 +245,16 @@ pub fn selection_items(text: &str, filter: &str, catalog: &Catalog, store: &Stor
         return Vec::new();
     }
     // Match action metadata only. Neither field goes through the home command parser.
-    let filter = filter.trim().to_lowercase();
+    let filter = filter.trim();
+    // A preview opened from /foo must never default to /foobar or a title match.
+    if let Some(key) = filter.strip_prefix('/')
+        && let Some((plugin, cmd)) = catalog
+            .commands(&store.enabled_plugins)
+            .find(|(_, cmd)| cmd.keyword.eq_ignore_ascii_case(key))
+    {
+        return vec![plugin_action(plugin, cmd, text)];
+    }
+    let filter = filter.to_lowercase();
     let matches = |s: &str| filter.is_empty() || s.to_lowercase().contains(&filter);
     let mut items = Vec::new();
     if matches("中英翻译") || matches("translate") || matches("fy") {
@@ -301,7 +322,16 @@ fn plugin_items(command: &str, catalog: &Catalog, store: &Store) -> Vec<Item> {
             continue;
         }
         if keyword == &prefix {
-            return vec![plugin_action(plugin, cmd, input.unwrap_or_default())];
+            let input = input.unwrap_or_default();
+            if input.is_empty() && cmd.on_empty == OnEmpty::PreviewClipboard {
+                return vec![Item::new(
+                    Kind::Plugin,
+                    format!("/{keyword}   {}", cmd.title),
+                    format!("{} · 预览剪贴板，确认后运行", plugin.meta.name),
+                    Action::PreviewClipboard(format!("/{keyword}")),
+                )];
+            }
+            return vec![plugin_action(plugin, cmd, input)];
         }
         matches.push(Item::new(
             Kind::Plugin,
@@ -486,6 +516,20 @@ mod tests {
         assert!(run("ex").is_empty());
         assert_eq!(run("quit")[0].action, Action::Quit);
         assert_eq!(run("reindex")[0].action, Action::Reindex);
+    }
+
+    #[test]
+    fn updates_require_an_explicit_command() {
+        for query in ["检查更新", "checkupdate", "  CheckUpdate  "] {
+            let results = items(query);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].title, "检查更新");
+            assert_eq!(results[0].kind, Kind::Command);
+            assert_eq!(results[0].action, Action::CheckUpdate);
+        }
+        for query in ["检查更", "更新", "checkupdate now", "/checkupdate"] {
+            assert!(items(query).is_empty());
+        }
     }
 
     #[test]
