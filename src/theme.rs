@@ -49,7 +49,8 @@ impl Palette {
     }
 }
 
-/// Segoe Fluent Icons (Win11) or Segoe MDL2 Assets (Win10) codepoints.
+/// Platform icon glyph codepoints: Segoe Fluent Icons on Windows, Apple Symbols + CJK on macOS.
+#[cfg(windows)]
 pub mod glyph {
     pub const INFO: char = '\u{E946}';
     pub const COPY: char = '\u{E8C8}';
@@ -66,17 +67,40 @@ pub mod glyph {
     pub const REFRESH: char = '\u{E72C}';
     pub const BACK: char = '\u{E72B}';
     pub const WARNING: char = '\u{E7BA}';
+    pub const RETURN: char = '\u{E751}';
+}
+
+/// Platform icon glyph codepoints: Apple Symbols + CJK fallback on macOS/non-Windows.
+#[cfg(not(windows))]
+pub mod glyph {
+    pub const INFO: char = '\u{2139}';
+    pub const COPY: char = '\u{2398}';
+    pub const SEARCH: char = '\u{2315}';
+    pub const APP: char = '\u{229E}';
+    pub const FILE: char = '\u{2399}';
+    pub const FOLDER: char = '\u{25A3}';
+    pub const CALC: char = '\u{00B1}';
+    pub const GLOBE: char = '\u{25CE}';
+    pub const TRANSLATE: char = '\u{6587}';
+    pub const SETTINGS: char = '\u{2699}';
+    pub const PLUGIN: char = '\u{2318}';
+    pub const POWER: char = '\u{2715}';
+    pub const REFRESH: char = '\u{21BB}';
+    pub const BACK: char = '\u{2190}';
+    pub const WARNING: char = '\u{26A0}';
+    pub const RETURN: char = '\u{23CE}';
 }
 
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
 
-/// Semibold UI text (Segoe UI Semibold + YaHei Bold).
+/// Semibold UI text (Segoe UI Semibold + YaHei Bold on Windows; SF Pro + PingFang SC Semibold on macOS).
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
 
+#[cfg(windows)]
 pub fn install_fonts(ctx: &egui::Context) {
     let fonts = r"C:\Windows\Fonts";
     let load = |names: &[&str]| {
@@ -140,6 +164,217 @@ pub fn install_fonts(ctx: &egui::Context) {
         ));
     }
 }
+
+#[cfg(target_os = "macos")]
+fn find_pingfang() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+
+    let direct = Path::new("/System/Library/Fonts/PingFang.ttc");
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let assets_root = Path::new("/System/Library/AssetsV2");
+    let mut font_dirs: Vec<PathBuf> = std::fs::read_dir(assets_root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("com_apple_MobileAsset_Font"))
+                && p.is_dir()
+        })
+        .collect();
+    font_dirs.sort();
+    font_dirs.reverse();
+    for dir in font_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+            {
+                let candidate = path.join("AssetData").join("PingFang.ttc");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn ttc_num_fonts(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"ttcf" {
+        Some(u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_cjk() -> Option<(FontData, FontData)> {
+    use eframe::egui::epaint::text::Blob;
+    use std::sync::Arc;
+
+    if let Some(path) = find_pingfang()
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let indices = match ttc_num_fonts(&bytes) {
+            Some(24) => Some((3, 11)),
+            Some(18) => Some((2, 8)),
+            _ => None,
+        };
+        if let Some((reg_idx, bold_idx)) = indices {
+            let blob: Blob = Arc::new(bytes);
+            return Some((
+                FontData::from_blob(Arc::clone(&blob), reg_idx),
+                FontData::from_blob(blob, bold_idx),
+            ));
+        }
+    }
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Hiragino Sans GB.ttc") {
+        let bold_idx = if ttc_num_fonts(&bytes).is_some_and(|n| n > 2) {
+            2
+        } else {
+            0
+        };
+        let blob: Blob = Arc::new(bytes);
+        return Some((
+            FontData::from_blob(Arc::clone(&blob), 0),
+            FontData::from_blob(blob, bold_idx),
+        ));
+    }
+    if let Ok(light) = std::fs::read("/System/Library/Fonts/STHeiti Light.ttc") {
+        let regular = FontData::from_owned(light);
+        let bold = std::fs::read("/System/Library/Fonts/STHeiti Medium.ttc")
+            .ok()
+            .map(FontData::from_owned)
+            .unwrap_or_else(|| regular.clone());
+        return Some((regular, bold));
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_latin() -> Option<(FontData, FontData)> {
+    use eframe::egui::epaint::text::Blob;
+    use std::sync::Arc;
+
+    // Prefer static non-variable faces (HelveticaNeue Regular=0, Medium=10, Bold=1) so epaint
+    // never rebuilds a variable-font harfrust instance on every bold text layout.
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") {
+        let count = ttc_num_fonts(&bytes).unwrap_or(0);
+        let bold_idx = if count > 10 {
+            10
+        } else if count > 1 {
+            1
+        } else {
+            0
+        };
+        let blob: Blob = Arc::new(bytes);
+        return Some((
+            FontData::from_blob(Arc::clone(&blob), 0),
+            FontData::from_blob(blob, bold_idx),
+        ));
+    }
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+        let blob: Blob = Arc::new(bytes);
+        return Some((
+            FontData::from_blob(Arc::clone(&blob), 0),
+            FontData::from_blob(blob, 0),
+        ));
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_fonts(ctx: &egui::Context) {
+    let cjk = load_macos_cjk();
+    let latin = load_macos_latin();
+
+    // Insert CJK before Latin at Highest so Latin renders ASCII and Chinese falls back to CJK.
+    // Also register CJK regular in "icons" at Lowest so glyph::TRANSLATE ('文') renders.
+    if let Some((cjk_reg, _)) = &cjk {
+        ctx.add_font(FontInsert::new(
+            "cjk",
+            cjk_reg.clone(),
+            vec![
+                InsertFontFamily {
+                    family: FontFamily::Proportional,
+                    priority: FontPriority::Highest,
+                },
+                InsertFontFamily {
+                    family: FontFamily::Monospace,
+                    priority: FontPriority::Lowest,
+                },
+                InsertFontFamily {
+                    family: FontFamily::Name("icons".into()),
+                    priority: FontPriority::Lowest,
+                },
+            ],
+        ));
+    }
+    if let Some((latin_reg, _)) = &latin {
+        ctx.add_font(FontInsert::new(
+            "latin",
+            latin_reg.clone(),
+            vec![
+                InsertFontFamily {
+                    family: FontFamily::Proportional,
+                    priority: FontPriority::Highest,
+                },
+                InsertFontFamily {
+                    family: FontFamily::Monospace,
+                    priority: FontPriority::Lowest,
+                },
+            ],
+        ));
+    }
+
+    let bold_family = || {
+        vec![InsertFontFamily {
+            family: FontFamily::Name("bold".into()),
+            priority: FontPriority::Lowest,
+        }]
+    };
+    if let Some((_, latin_bold)) = latin {
+        ctx.add_font(FontInsert::new("latin_bold", latin_bold, bold_family()));
+    }
+    if let Some((_, cjk_bold)) = cjk {
+        ctx.add_font(FontInsert::new("cjk_bold", cjk_bold, bold_family()));
+    }
+
+    if let Ok(symbols) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        ctx.add_font(FontInsert::new(
+            "icons",
+            FontData::from_owned(symbols),
+            vec![InsertFontFamily {
+                family: FontFamily::Name("icons".into()),
+                priority: FontPriority::Highest,
+            }],
+        ));
+    }
+    // Zapf Dingbats provides U+2715 (glyph::POWER), which is absent from Apple Symbols and PingFang.
+    if let Ok(dingbats) = std::fs::read("/System/Library/Fonts/ZapfDingbats.ttf") {
+        ctx.add_font(FontInsert::new(
+            "icons_dingbats",
+            FontData::from_owned(dingbats),
+            vec![InsertFontFamily {
+                family: FontFamily::Name("icons".into()),
+                priority: FontPriority::Lowest,
+            }],
+        ));
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn install_fonts(_ctx: &egui::Context) {}
 
 pub fn apply(ctx: &egui::Context, p: &Palette) {
     let mut visuals = if p.dark {

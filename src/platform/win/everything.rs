@@ -30,6 +30,32 @@ const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 pub type Reply = Result<Vec<Hit>, &'static str>;
 pub const UNAVAILABLE: &str = "未检测到 Everything，请启动标准版后按回车重试";
 pub const UNRESPONSIVE: &str = "Everything 未响应，请检查它是否正在运行，然后按回车重试";
+pub const ENGINE_NAME: &str = "Everything";
+pub const HAS_DOWNLOAD_BUTTON: bool = true;
+
+pub fn format_time(ticks: u64) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
+    };
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Sort {
@@ -94,8 +120,9 @@ impl Hit {
             self.name.clone()
         } else {
             format!(
-                r"{}\{}",
+                "{}{}{}",
                 self.path.trim_end_matches(std::path::MAIN_SEPARATOR),
+                std::path::MAIN_SEPARATOR,
                 self.name
             )
         }

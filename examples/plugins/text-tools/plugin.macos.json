@@ -1,0 +1,13 @@
+{
+  "api_version": 1,
+  "id": "text-tools",
+  "name": "文本工具",
+  "version": "1.1.0",
+  "description": "选中文字后长按中键，或输入 /upper 预览剪贴板。也可输入 /upper hello。",
+  "entry": "main.py",
+  "commands": [
+    { "keyword": "upper", "title": "转为大写", "on_empty": "preview_clipboard" },
+    { "keyword": "lower", "title": "转为小写", "on_empty": "preview_clipboard" },
+    { "keyword": "length", "title": "统计字符数", "on_empty": "preview_clipboard" }
+  ]
+}

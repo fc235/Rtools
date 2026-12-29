@@ -9,8 +9,25 @@ use std::{
 
 fn normalize(input: &str) -> Option<PathBuf> {
     let path = std::path::absolute(search::local_path(input)?).ok()?;
+    #[cfg(windows)]
     let normalized: PathBuf = path.components().collect();
-    normalized.parent()?; // Do not add a whole drive, even via D:\foo\..
+    #[cfg(not(windows))]
+    let normalized = {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !out.pop() {
+                        return None;
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    normalized.parent()?; // Do not add a whole drive or root, even via D:\foo\.. or /tmp/..
     Some(normalized)
 }
 
@@ -27,8 +44,12 @@ fn insert(paths: &mut Vec<PathBuf>, path: PathBuf) -> bool {
 
 #[test]
 fn local_directories_are_validated_and_deduplicated() {
-    for path in [r"not-a-path", r"C:\", r"C:\Windows\..", r"\\server\share"] {
-        assert!(normalize(path).is_none());
+    #[cfg(windows)]
+    let invalid = [r"not-a-path", r"C:\", r"C:\Windows\..", r"\\server\share"];
+    #[cfg(not(windows))]
+    let invalid = ["not-a-path", "/", "/tmp/..", r"\\server\share"];
+    for path in invalid {
+        assert!(normalize(path).is_none(), "{path}");
     }
     let dir = std::env::temp_dir();
     let mut dirs = Vec::new();
@@ -56,7 +77,9 @@ fn collect(
             invalid += 1;
             continue;
         };
-        let inserted = if path.is_dir() {
+        let inserted = if search::is_app_bundle(&path) {
+            insert(files, path)
+        } else if path.is_dir() {
             insert(dirs, path)
         } else if search::app_file(&path) && path.is_file() {
             insert(files, path)
@@ -71,8 +94,12 @@ fn collect(
         }
     }
     if added == 0 {
+        #[cfg(windows)]
+        let invalid_msg = "请拖入本地 EXE、BAT、CMD、快捷方式或文件夹";
+        #[cfg(not(windows))]
+        let invalid_msg = "请拖入本地应用（.app）、脚本或文件夹";
         return Err(if invalid > 0 {
-            "请拖入本地 EXE、BAT、CMD、快捷方式或文件夹"
+            invalid_msg
         } else {
             "已添加过这些项目"
         }
@@ -147,7 +174,7 @@ impl App {
         self.show(ctx);
     }
 
-    pub(super) fn paint_drop_target(&self, ui: &egui::Ui) {
+    pub(super) fn paint_drop_target(&self, ui: &egui::Ui, card_rect: egui::Rect) {
         if !ui.input(|i| !i.raw.hovered_files.is_empty()) || !self.accepts_apps() {
             return;
         }
@@ -156,7 +183,7 @@ impl App {
             egui::Order::Foreground,
             egui::Id::unique("drop_apps"),
         ));
-        let r = ui.max_rect().shrink(4.);
+        let r = card_rect.shrink(4.);
         painter.rect_filled(r, 9., p.card);
         painter.rect_filled(r, 9., p.selected);
         painter.rect_stroke(r, 9., Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -171,7 +198,14 @@ impl App {
         let hint = if self.view == View::Settings {
             "只添加到列表，保存后生效"
         } else {
-            "支持 EXE、BAT、CMD、快捷方式和文件夹，不会自动运行"
+            #[cfg(windows)]
+            {
+                "支持 EXE、BAT、CMD、快捷方式和文件夹，不会自动运行"
+            }
+            #[cfg(not(windows))]
+            {
+                "支持应用（.app）、脚本和文件夹，不会自动运行"
+            }
         };
         painter.text(
             center + vec2(0., 11.),

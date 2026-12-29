@@ -56,7 +56,8 @@ fn identity(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 impl Tray {
-    pub fn show(hwnd: HWND, emit: impl Fn(Command) + 'static) -> Option<Self> {
+    pub fn show(hwnd: isize, emit: impl Fn(Command) + 'static) -> Option<Self> {
+        let hwnd = hwnd as HWND;
         if hwnd.is_null() {
             return None;
         }
@@ -223,7 +224,7 @@ mod tests {
                 Shell_NotifyIconGetRect(&id, &mut RECT::default()) >= 0
             };
             let (tx, rx) = mpsc::channel();
-            let tray = Tray::show(hwnd, move |cmd| tx.send(cmd).unwrap()).unwrap();
+            let tray = Tray::show(hwnd as isize, move |cmd| tx.send(cmd).unwrap()).unwrap();
             assert!(registered());
             for event in [NIN_SELECT, NIN_KEYSELECT] {
                 SendMessageW(hwnd, CALLBACK, 0, ((ICON_ID << 16) | event) as isize);
@@ -233,7 +234,7 @@ mod tests {
             assert!(matches!(rx.try_recv(), Ok(Command::TaskbarCreated)));
             drop(tray);
             assert!(!registered());
-            let _tray = Tray::show(hwnd, |_| {}).unwrap();
+            let _tray = Tray::show(hwnd as isize, |_| {}).unwrap();
             assert!(registered());
             DestroyWindow(hwnd);
             assert!(!registered());

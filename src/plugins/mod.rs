@@ -8,10 +8,12 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::mpsc,
 };
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash},
     Storage::FileSystem::{
@@ -21,6 +23,21 @@ use windows_sys::Win32::{
 
 pub type Approvals = BTreeMap<String, String>;
 const API_VERSION: u32 = 1;
+
+pub fn engine_label(entry: &str) -> &'static str {
+    match Path::new(entry)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("exe") => "EXE",
+        Some("ps1") => "PowerShell",
+        Some("py") => "Python",
+        Some("sh" | "zsh" | "command") => "Shell",
+        _ => "可执行文件",
+    }
+}
 
 #[derive(Clone, Deserialize)]
 pub struct Manifest {
@@ -96,17 +113,28 @@ impl Manifest {
         }
         // An entry is one file name, never a command line, device, ADS or subpath.
         let Some((stem, ext)) = meta.entry.rsplit_once('.') else {
+            #[cfg(windows)]
             return Err("entry 应为插件目录内的 .ps1 或 .exe 文件名".into());
+            #[cfg(not(windows))]
+            return Err("entry 应为插件目录内的 .py、.sh、.zsh 或 .bin 文件名".into());
         };
-        if !matches!(ext.to_ascii_lowercase().as_str(), "ps1" | "exe")
+        #[cfg(windows)]
+        let valid_ext = matches!(ext.to_ascii_lowercase().as_str(), "ps1" | "exe");
+        #[cfg(not(windows))]
+        let valid_ext = matches!(ext.to_ascii_lowercase().as_str(), "py" | "sh" | "zsh" | "bin");
+        if !valid_ext
             || reserved_device(stem)
             || !stem.starts_with(char::is_alphanumeric)
             || !stem
                 .chars()
                 .all(|c| c.is_alphanumeric() || "-_ .".contains(c))
+            || stem.contains("..")
             || !label(&meta.entry, 128)
         {
+            #[cfg(windows)]
             return Err("entry 只允许同目录下的 .ps1 或 .exe 文件名".into());
+            #[cfg(not(windows))]
+            return Err("entry 只允许同目录下的 .py、.sh、.zsh 或 .bin 文件名".into());
         }
         if !(1..=64).contains(&meta.commands.len()) {
             return Err("每个插件需要 1–64 条命令".into());
@@ -146,6 +174,7 @@ fn local_root(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn check_dir(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("无法读取目录：{e}"))?;
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -154,6 +183,16 @@ fn check_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn check_dir(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("无法读取目录：{e}"))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("需要真实的插件目录，不支持符号链接".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn read_file(path: &Path, limit: u64, bytes: &mut Vec<u8>) -> Result<File, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let error = |e| format!("无法读取 {name}：{e}");
@@ -181,6 +220,71 @@ fn read_file(path: &Path, limit: u64, bytes: &mut Vec<u8>) -> Result<File, Strin
     Ok(file)
 }
 
+#[cfg(not(windows))]
+fn read_file(path: &Path, limit: u64, bytes: &mut Vec<u8>) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let error = |e| format!("无法读取 {name}：{e}");
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(error)?;
+    let meta = file.metadata().map_err(error)?;
+    if !meta.is_file() {
+        return Err(format!("{name} 不是普通文件"));
+    }
+    if meta.len() > limit {
+        return Err(format!("{name} 超过 {} KiB", limit / 1024));
+    }
+    let start = bytes.len();
+    (&mut file)
+        .take(limit + 1)
+        .read_to_end(bytes)
+        .map_err(error)?;
+    if (bytes.len() - start) as u64 > limit {
+        return Err(format!("{name} 超过 {} KiB", limit / 1024));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
+    let mut hash = [0u8; 32];
+    // SAFETY: both buffers stay live for this call; input size is bounded above.
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            hash.as_mut_ptr(),
+            hash.len() as u32,
+        )
+    };
+    if status < 0 {
+        return Err("无法校验插件内容".into());
+    }
+    Ok(hash)
+}
+
+#[cfg(target_os = "macos")]
+fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const libc::c_void, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let len = u32::try_from(bytes.len()).map_err(|_| "无法校验插件内容".to_owned())?;
+    let mut hash = [0u8; 32];
+    // SAFETY: `bytes` and `hash` stay live for this call; CC_SHA256 writes 32 bytes to `hash`.
+    let ptr = unsafe { CC_SHA256(bytes.as_ptr().cast(), len, hash.as_mut_ptr()) };
+    if ptr.is_null() {
+        return Err("无法校验插件内容".into());
+    }
+    Ok(hash)
+}
+
 impl Plugin {
     fn read(dir: &Path) -> Result<(Self, File), String> {
         check_dir(dir)?;
@@ -193,22 +297,7 @@ impl Plugin {
         let meta = Manifest::parse(&bytes[start..])?;
         bytes.push(0);
         let file = read_file(&dir.join(&meta.entry), 64 * 1024 * 1024, &mut bytes)?;
-        let mut hash = [0u8; 32];
-        // SAFETY: both buffers stay live for this call; input size is bounded above.
-        let status = unsafe {
-            BCryptHash(
-                BCRYPT_SHA256_ALG_HANDLE,
-                std::ptr::null(),
-                0,
-                bytes.as_ptr(),
-                bytes.len() as u32,
-                hash.as_mut_ptr(),
-                hash.len() as u32,
-            )
-        };
-        if status < 0 {
-            return Err("无法校验插件内容".into());
-        }
+        let hash = sha256(&bytes)?;
         let fingerprint = hash.iter().map(|b| format!("{b:02x}")).collect();
         Ok((
             Self {
@@ -426,9 +515,13 @@ impl Manager {
         }
         self.catalog = Catalog::default();
         let Some(root) = self.root.clone() else {
+            #[cfg(windows)]
+            let reason = "无法获取 APPDATA 路径";
+            #[cfg(not(windows))]
+            let reason = "无法获取数据目录路径";
             self.catalog
                 .problems
-                .push(("插件目录".into(), "无法获取 APPDATA 路径".into()));
+                .push(("插件目录".into(), reason.into()));
             return;
         };
         let (tx, rx) = mpsc::channel();
@@ -473,6 +566,7 @@ pub fn install_example(root: &Path) -> Result<(), String> {
             e.to_string()
         }
     })?;
+    #[cfg(windows)]
     for (name, bytes) in [
         (
             "main.ps1",
@@ -486,6 +580,32 @@ pub fn install_example(root: &Path) -> Result<(), String> {
         File::create_new(dir.join(name))
             .and_then(|mut f| f.write_all(bytes))
             .map_err(|e| format!("无法写入示例：{e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (name, bytes, make_executable) in [
+            (
+                "main.py",
+                &include_bytes!("../../examples/plugins/text-tools/main.py")[..],
+                true,
+            ),
+            (
+                "plugin.json",
+                &include_bytes!("../../examples/plugins/text-tools/plugin.macos.json")[..],
+                false,
+            ),
+        ] {
+            let mut file =
+                File::create_new(dir.join(name)).map_err(|e| format!("无法写入示例：{e}"))?;
+            file.write_all(bytes)
+                .map_err(|e| format!("无法写入示例：{e}"))?;
+            if make_executable {
+                file.set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("无法写入示例：{e}"))?;
+            }
+        }
     }
     Ok(())
 }

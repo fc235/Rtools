@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app_drop;
 mod calc;
@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 use store::{AppRecord, HomeMode};
 use theme::{Palette, glyph};
 use translate::Translation;
-use windows_sys::Win32::Foundation::HWND;
 
 const WIDTH: f32 = 760.0;
 const INPUT_H: f32 = 64.0;
@@ -42,7 +41,19 @@ const ROW_H: f32 = 54.0;
 const MAX_VISIBLE: usize = 8;
 const FOOTER_H: f32 = 34.0;
 const RESUME_FOR: Duration = Duration::from_secs(30);
-const RETURN_GLYPH: char = '\u{E751}';
+/// On macOS, keep a fixed-size transparent NSWindow with an outer shadow margin and
+/// paint the dynamic-height rounded card on the GPU. This eliminates NSWindow resize
+/// storms, upward AppKit origin jumps, and Metal CAMetalLayer swapchain stalls.
+#[cfg(all(target_os = "macos", not(test)))]
+const CARD_PAD: f32 = 20.0;
+#[cfg(not(all(target_os = "macos", not(test))))]
+const CARD_PAD: f32 = 0.0;
+#[cfg(all(target_os = "macos", not(test)))]
+const MACOS_WINDOW_H: f32 = 700.0;
+#[cfg(target_os = "macos")]
+const QUICK_SELECT_MOD: egui::Modifiers = egui::Modifiers::COMMAND;
+#[cfg(not(target_os = "macos"))]
+const QUICK_SELECT_MOD: egui::Modifiers = egui::Modifiers::ALT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SelectionTarget {
@@ -218,6 +229,7 @@ fn hwnd_of(cc: &eframe::CreationContext<'_>) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match cc.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr() as isize,
         _ => 0,
     }
 }
@@ -237,7 +249,7 @@ impl App {
         let mut app = Self::launcher(&ctx, palette);
         let hwnd = hwnd_of(cc);
         window::style(
-            hwnd as HWND,
+            hwnd,
             if palette.dark {
                 0x0046_3E3C
             } else {
@@ -333,8 +345,8 @@ impl App {
         }
     }
 
-    fn hwnd(&self) -> HWND {
-        self.hwnd as HWND
+    fn hwnd(&self) -> isize {
+        self.hwnd
     }
 
     fn sync_tray(&mut self, ctx: &egui::Context) {
@@ -355,7 +367,7 @@ impl App {
     }
 
     fn plugin_query(&self) -> bool {
-        self.view == View::Apps && self.query.trim_start().starts_with('/')
+        self.view == View::Apps && matches!(results::parse_mode(&self.query), Mode::Plugin(_))
     }
 
     fn sync_app_files(&mut self) {
@@ -461,13 +473,14 @@ impl App {
 
     /// Centers the window horizontally on the monitor under the cursor, a bit above the middle.
     fn place(&self, ctx: &egui::Context) {
-        if let Some((l, t, w, h)) = window::cursor_monitor_work_area() {
-            let ppp = ctx
-                .input(|i| i.viewport().native_pixels_per_point)
-                .unwrap_or(1.0);
-            let x = (l as f32 + (w as f32 - WIDTH * ppp) / 2.0) / ppp;
-            let y = (t as f32 + h as f32 * 0.2) / ppp;
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(x, y)));
+        let ppp = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or(1.0);
+        if let Some((x, y)) = window::window_position(WIDTH, ppp) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(
+                x - CARD_PAD,
+                y - CARD_PAD,
+            )));
         }
     }
 
@@ -477,6 +490,10 @@ impl App {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        #[cfg(target_os = "macos")]
+        if self.hwnd != 0 {
+            window::force_foreground(self.hwnd());
+        }
         self.visible = true;
         self.resume_until = None;
         self.drop_grace = None;
@@ -509,6 +526,9 @@ impl App {
         self.drop_grace = None;
         self.had_focus = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if self.hwnd != 0 {
+            window::deactivate(self.hwnd);
+        }
     }
 
     /// Only losing focus is resumable. Esc, executing an action and manually
@@ -671,7 +691,7 @@ impl App {
     }
 
     fn capture_selection(&self, ctx: &egui::Context, foreground: isize, target: SelectionTarget) {
-        if foreground == 0 || foreground == self.hwnd {
+        if foreground == 0 || window::is_self(self.hwnd, foreground) {
             return;
         }
         let Some(capture) = selection::Capture::begin(foreground) else {
@@ -757,12 +777,12 @@ impl App {
                     {
                         self.settings.record(Ok(key));
                     } else if Some(key) == self.hotkeys.active.show {
-                        if self.visible && foreground == self.hwnd {
+                        if self.visible && window::is_self(self.hwnd, foreground) {
                             self.hide(ctx);
                         } else {
                             self.show(ctx);
                         }
-                    } else if foreground == self.hwnd {
+                    } else if window::is_self(self.hwnd, foreground) {
                         self.translate_own(ctx);
                     } else {
                         self.capture_selection(ctx, foreground, SelectionTarget::Translate);
@@ -820,7 +840,9 @@ impl App {
     fn poll_workers(&mut self, ctx: &egui::Context) {
         self.update.poll();
         let now = Instant::now();
-        if now >= self.hotkey_retry_at {
+        let needs_tray = self.store.show_tray_icon && self.hwnd != 0 && self.tray.is_none();
+        let needs_hotkey = self.hotkeys.needs_retry(&self.store.shortcuts);
+        if (needs_tray || needs_hotkey) && now >= self.hotkey_retry_at {
             self.hotkey_retry_at = now + Duration::from_secs(1);
             // Explorer may not have created its notification area at login yet.
             self.sync_tray(ctx);
@@ -833,7 +855,11 @@ impl App {
                     });
                 }
             }
-            ctx.request_repaint_after(Duration::from_secs(1));
+            if (self.store.show_tray_icon && self.hwnd != 0 && self.tray.is_none())
+                || self.hotkeys.needs_retry(&self.store.shortcuts)
+            {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
         }
         if self.plugins.poll() && (self.plugin_query() || self.view == View::Selection) {
             self.refresh();
@@ -1007,7 +1033,11 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.window_fill.to_normalized_gamma_f32()
+        if CARD_PAD > 0.0 {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            visuals.window_fill.to_normalized_gamma_f32()
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1016,13 +1046,29 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         if self.view != View::Settings
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
         {
             self.open_settings(&ctx);
         }
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, self.palette.card);
-        let content = ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
+        let card_area = if CARD_PAD > 0.0 {
+            Rect::from_min_size(
+                full.min + vec2(CARD_PAD, CARD_PAD),
+                vec2(WIDTH, (full.height() - CARD_PAD * 2.0).max(INPUT_H)),
+            )
+        } else {
+            full
+        };
+        let bg_slots = if CARD_PAD > 0.0 {
+            Some((
+                ui.painter().add(egui::Shape::Noop),
+                ui.painter().add(egui::Shape::Noop),
+            ))
+        } else {
+            ui.painter().rect_filled(full, 0.0, self.palette.card);
+            None
+        };
+        let content = ui.scope_builder(egui::UiBuilder::new().max_rect(card_area), |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             match self.view {
                 View::Apps | View::Selection | View::Files | View::Result(_) => {
@@ -1034,22 +1080,71 @@ impl eframe::App for App {
         });
         // Consume the opening keystroke before making preview actions available.
         self.poll_clipboard(&ctx);
-        self.paint_drop_target(ui);
-        // Fit the window to its content.
+        // Fit the window (or macOS card) to its content.
         let h = content.response.rect.height().ceil().max(INPUT_H);
         // Keep the old result-list height while a file query or sort change is
-        // waiting for Everything. The old rows are no longer actionable, but
-        // shrinking the panel for one frame makes the window jump before the
+        // waiting for Everything/Spotlight. The old rows are no longer actionable,
+        // but shrinking the panel for one frame makes the window jump before the
         // replacement results arrive. Once the reply is ready, fit normally.
         let hold_file_height =
             self.view == View::Files && self.files.pending() && self.last_height > h;
+        let card_h = if hold_file_height {
+            self.last_height
+        } else {
+            h
+        };
+        let card_rect = if CARD_PAD > 0.0 {
+            Rect::from_min_size(card_area.min, vec2(WIDTH, card_h))
+        } else {
+            full
+        };
+        if let Some((shadow_idx, card_idx)) = bg_slots {
+            let shadow = egui::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: if self.palette.dark {
+                    Color32::from_black_alpha(120)
+                } else {
+                    Color32::from_black_alpha(52)
+                },
+            };
+            ui.painter()
+                .set(shadow_idx, shadow.as_shape(card_rect, 12.0));
+            let border = if self.palette.dark {
+                Color32::from_rgb(0x3C, 0x3E, 0x46)
+            } else {
+                Color32::from_rgb(0xD6, 0xD8, 0xDE)
+            };
+            ui.painter().set(
+                card_idx,
+                egui::epaint::RectShape::new(
+                    card_rect,
+                    12.0,
+                    self.palette.card,
+                    egui::Stroke::new(1.0, border),
+                    egui::StrokeKind::Outside,
+                ),
+            );
+            if ctx.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !card_rect.contains(pos))
+            }) {
+                self.hide_on_blur(&ctx);
+            }
+        }
+        self.paint_drop_target(ui, card_rect);
         if self.visible
             && content.response.rect.height() > 0.0
             && (h - self.last_height).abs() > 0.5
             && !hold_file_height
         {
             self.last_height = h;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIDTH, h)));
+            if CARD_PAD == 0.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIDTH, h)));
+            }
         }
     }
 }
@@ -1097,10 +1192,23 @@ impl App {
             }
             // A held shortcut must not advance from completion to preview to execution.
             if self.plugin_query() || (self.view == View::Selection && !editing) {
-                i.events.retain(|e| !matches!(e,
-                    egui::Event::Key { key, modifiers, pressed: true, repeat: true, .. }
-                    if *key == egui::Key::Enter || (modifiers.alt && DIGITS.contains(key))
-                ));
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Key {
+                            key,
+                            modifiers,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        } if *key == egui::Key::Enter
+                            || ((if cfg!(target_os = "macos") {
+                                modifiers.command
+                            } else {
+                                modifiers.alt
+                            }) && DIGITS.contains(key))
+                    )
+                });
             }
             let newline = editing && i.events.iter().any(|event| {
                 matches!(event, egui::Event::Key { key: egui::Key::Enter, modifiers, pressed: true, .. } if modifiers.shift)
@@ -1165,7 +1273,7 @@ impl App {
         for (i, key) in DIGITS.into_iter().enumerate() {
             if !editing
                 && !composing
-                && ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::ALT, key))
+                && ctx.input_mut(|inp| inp.consume_key(QUICK_SELECT_MOD, key))
             {
                 chosen = Some((i, false));
             }
@@ -1200,7 +1308,11 @@ impl App {
             let settings = ui
                 .interact(badge, egui::Id::unique("badge_settings"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("设置  Ctrl+,");
+                .on_hover_text(if cfg!(target_os = "macos") {
+                    "设置  Cmd+,"
+                } else {
+                    "设置  Ctrl+,"
+                });
             settings.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "设置"));
             if settings.clicked() {
                 self.open_settings(ctx);
@@ -1434,7 +1546,13 @@ impl App {
                 Mode::Plugin(_) if self.plugins.loading() => "正在加载插件…",
                 Mode::Plugin(_) => "没有匹配的插件命令，输入 / 查看命令，或输入「插件」管理插件",
                 Mode::Apps(_) if self.index_rx.is_some() => "正在索引本地应用…",
-                Mode::Apps(_) => "没有匹配的应用，可粘贴程序完整路径，或按 Ctrl+, 添加目录",
+                Mode::Apps(_) => {
+                    if cfg!(target_os = "macos") {
+                        "没有匹配的应用，可粘贴程序完整路径，或按 Cmd+, 添加目录"
+                    } else {
+                        "没有匹配的应用，可粘贴程序完整路径，或按 Ctrl+, 添加目录"
+                    }
+                }
             }
         };
         let x = r.left() + 32.0;
@@ -1464,7 +1582,9 @@ impl App {
             FontId::proportional(14.5),
             p.subtext,
         );
-        if self.view == View::Files && matches!(self.files, Files::Failed(everything::UNAVAILABLE))
+        if everything::HAS_DOWNLOAD_BUTTON
+            && self.view == View::Files
+            && matches!(self.files, Files::Failed(everything::UNAVAILABLE))
         {
             let download = settings::button(
                 ui,
@@ -1517,7 +1637,14 @@ impl App {
                 action,
             ));
             if matches!(&item.action, Action::Launch(t) if !t.starts_with("shell:")) {
-                hints.push(("Ctrl+Enter", "打开位置"));
+                hints.push((
+                    if cfg!(target_os = "macos") {
+                        "Cmd+Enter"
+                    } else {
+                        "Ctrl+Enter"
+                    },
+                    "打开位置",
+                ));
             }
         } else if matches!(self.files, Files::Failed(_)) {
             hints.push(("Enter", "重试"));
@@ -1544,7 +1671,7 @@ impl App {
                 Files::Ready(_) => Some(Color32::from_rgb(72, 199, 142)),
                 _ => None,
             };
-            ("Everything".into(), p.faint, dot)
+            (everything::ENGINE_NAME.into(), p.faint, dot)
         } else {
             match results::parse_mode(&self.query) {
                 Mode::Translate(_) => (
@@ -2002,15 +2129,19 @@ fn draw_row(
         painter.text(
             pos2(right, r.center().y),
             Align2::RIGHT_CENTER,
-            RETURN_GLYPH,
+            glyph::RETURN,
             theme::icon_font(13.0),
             p.accent,
         );
     } else if i < 9 {
+        #[cfg(target_os = "macos")]
+        let shortcut = format!("Cmd+{}", i + 1);
+        #[cfg(not(target_os = "macos"))]
+        let shortcut = format!("Alt+{}", i + 1);
         painter.text(
             pos2(right, r.center().y),
             Align2::RIGHT_CENTER,
-            format!("Alt+{}", i + 1),
+            shortcut,
             FontId::proportional(11.0),
             p.faint,
         );
@@ -2058,21 +2189,27 @@ fn main() -> eframe::Result {
         return Ok(());
     };
     let _com = shell::init_com();
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("rtools")
+        .with_icon(
+            eframe::icon_data::from_png_bytes(include_bytes!("../assets/rtools.png"))
+                .expect("invalid rtools window icon"),
+        )
+        .with_visible(!background)
+        .with_active(!background)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_drag_and_drop(true)
+        .with_always_on_top()
+        .with_taskbar(false);
+    #[cfg(all(target_os = "macos", not(test)))]
+    let viewport = viewport
+        .with_transparent(true)
+        .with_inner_size([WIDTH + CARD_PAD * 2.0, MACOS_WINDOW_H + CARD_PAD * 2.0]);
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    let viewport = viewport.with_inner_size([WIDTH, INPUT_H]);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("rtools")
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/rtools.png"))
-                    .expect("invalid rtools window icon"),
-            )
-            .with_visible(!background)
-            .with_active(!background)
-            .with_inner_size([WIDTH, INPUT_H])
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_drag_and_drop(true)
-            .with_always_on_top()
-            .with_taskbar(false),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

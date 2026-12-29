@@ -1,16 +1,11 @@
-//! Windows-specific helpers: window styling, selected-text capture, icons, Everything IPC.
+//! Platform-specific helpers: window styling, selected-text capture, icons, file search, tray, startup.
 
-pub mod everything;
-pub mod icon;
-pub mod instance;
-pub mod middle;
-pub mod selection;
-pub mod shell;
-pub mod startup;
-pub mod tray;
-pub mod window;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+pub use win::*;
 
-/// Encodes a string as a null-terminated UTF-16 buffer.
-pub fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;

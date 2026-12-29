@@ -1,4 +1,4 @@
-//! Small persisted state: launch counts and settings, stored as JSON in %APPDATA%\rtools.
+//! Small persisted state: launch counts and settings, stored as JSON in the app data directory.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -84,8 +84,30 @@ impl Default for Store {
     }
 }
 
+#[cfg(windows)]
 pub fn directory() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("rtools"))
+}
+
+#[cfg(not(windows))]
+pub fn directory() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("RTOOLS_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("APPDATA")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("rtools"));
+    }
+    Some(
+        PathBuf::from(std::env::var_os("HOME")?)
+            .join("Library")
+            .join("Application Support")
+            .join("rtools"),
+    )
 }
 
 fn path() -> Option<PathBuf> {
@@ -114,7 +136,11 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let file = path().ok_or("无法打开设置目录，请检查 APPDATA 权限")?;
+        #[cfg(windows)]
+        let missing = "无法打开设置目录，请检查 APPDATA 权限";
+        #[cfg(not(windows))]
+        let missing = "无法打开设置目录，请检查目录权限";
+        let file = path().ok_or(missing)?;
         self.write_to(&file)
             .map_err(|_| "无法写入设置，请检查文件权限".to_owned())
     }

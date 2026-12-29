@@ -114,6 +114,14 @@ pub enum Mode<'a> {
 
 pub fn parse_mode(query: &str) -> Mode<'_> {
     let t = query.trim_start();
+    // On Unix/macOS, absolute paths begin with `/`. Treat an existing launchable
+    // local target as an app path rather than a `/plugin` slash command.
+    let trimmed = t.trim_end();
+    if let Some(path) = crate::search::local_path(trimmed)
+        && crate::search::is_launchable_target(path)
+    {
+        return Mode::Apps(trimmed);
+    }
     if let Some(command) = t.strip_prefix('/') {
         return Mode::Plugin(command);
     }
@@ -204,12 +212,15 @@ pub fn build(query: &str, index: Option<&Index>, store: &Store, plugins: &Catalo
         )),
         "find" => Some((
             "搜索文件和文件夹",
-            "Everything",
+            crate::platform::everything::ENGINE_NAME,
             Action::Find,
             glyph::FOLDER,
         )),
         "reindex" | "重建索引" => Some((
             "重建应用索引",
+            #[cfg(target_os = "macos")]
+            "重新扫描应用程序和本地应用目录",
+            #[cfg(not(target_os = "macos"))]
             "重新扫描开始菜单、桌面和本地应用目录",
             Action::Reindex,
             glyph::REFRESH,
@@ -224,8 +235,7 @@ pub fn build(query: &str, index: Option<&Index>, store: &Store, plugins: &Catalo
     }
 
     if let Some(path) = crate::search::local_path(q) {
-        if crate::search::executable(path)
-            && path.is_file()
+        if crate::search::is_launchable_target(path)
             && let Some(entry) = crate::search::Entry::local(path)
         {
             return vec![app_item(&entry)];
@@ -265,12 +275,12 @@ pub fn selection_items(text: &str, filter: &str, catalog: &Catalog, store: &Stor
             Action::Translate(text.into()),
         ));
     }
-    if matches("搜索本地文件") || matches("搜索文件") || matches("find") || matches("Everything")
-    {
+    let engine = crate::platform::everything::ENGINE_NAME;
+    if matches("搜索本地文件") || matches("搜索文件") || matches("find") || matches(engine) {
         let mut find = Item::new(
             Kind::Command,
             "搜索本地文件",
-            "Everything · 查找文件和文件夹",
+            format!("{engine} · 查找文件和文件夹"),
             Action::Find,
         );
         find.glyph = Some(glyph::FOLDER);
@@ -354,19 +364,41 @@ fn app_item(e: &crate::search::Entry) -> Item {
             .parent()
             .unwrap_or_else(|| std::path::Path::new(""))
             .to_string_lossy();
-        if let Some((_, folder)) = directory.split_once(r"Start Menu\Programs") {
-            let folder = folder.trim_start_matches(std::path::MAIN_SEPARATOR);
-            if folder.is_empty() {
-                "开始菜单".to_owned()
+        #[cfg(target_os = "macos")]
+        {
+            if directory == "/System/Applications" {
+                "系统应用".to_owned()
+            } else if let Some(folder) = directory.strip_prefix("/System/Applications/") {
+                format!("系统应用  /  {folder}")
+            } else if directory == "/Applications" {
+                "应用程序".to_owned()
+            } else if let Some(folder) = directory.strip_prefix("/Applications/") {
+                format!("应用程序  /  {folder}")
             } else {
-                format!("开始菜单  /  {folder}")
+                directory.into_owned()
             }
-        } else {
-            directory.into_owned()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some((_, folder)) = directory.split_once(r"Start Menu\Programs") {
+                let folder = folder.trim_start_matches(std::path::MAIN_SEPARATOR);
+                if folder.is_empty() {
+                    "开始菜单".to_owned()
+                } else {
+                    format!("开始菜单  /  {folder}")
+                }
+            } else {
+                directory.into_owned()
+            }
         }
     };
     let path = std::path::Path::new(&e.target);
-    let title = if crate::search::executable(path) {
+    let is_app = crate::search::is_app_bundle(path)
+        || (cfg!(target_os = "macos")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app")));
+    let title = if crate::search::executable(path) && !is_app {
         path.file_name().and_then(|s| s.to_str()).unwrap_or(&e.name)
     } else {
         &e.name
@@ -417,6 +449,7 @@ mod tests {
         build(query, None, &Store::default(), &Catalog::default())
     }
 
+    #[cfg(windows)]
     #[test]
     fn absolute_local_executable_paths_do_not_require_an_index_or_parse_arguments() {
         let dir = std::env::temp_dir().join(format!("rtools-path-{}", std::process::id()));
@@ -442,6 +475,78 @@ mod tests {
             assert!(run(target).is_empty());
         }
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn absolute_local_executable_paths_do_not_require_an_index_or_parse_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (suffix, is_dir) in [
+            (".app", true),
+            (".sh", false),
+            (".command", false),
+            (".sh.txt", false),
+        ] {
+            let path = dir.path().join(format!("本地 软件{suffix}"));
+            if is_dir {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "#!/bin/sh\n").unwrap();
+                if !suffix.ends_with(".txt") {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+            let target = path.to_str().unwrap();
+            let run = items;
+            for q in [target.to_owned(), format!("  \"{target}\"  ")] {
+                let items = run(&q);
+                if suffix.ends_with(".txt") {
+                    assert!(items.is_empty());
+                    continue;
+                }
+                assert_eq!(items.len(), 1, "{q}");
+                assert_eq!(items[0].kind, Kind::App);
+                assert_eq!(items[0].action, Action::Launch(target.into()));
+                if is_dir {
+                    assert_eq!(items[0].title, "本地 软件");
+                }
+            }
+            assert!(run(&format!("\"{target}\" --arg")).is_empty());
+            assert!(run(&format!("{target} && other.sh")).is_empty());
+            if is_dir {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(run(target).is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_item_formats_macos_bundle_title_and_subtitle() {
+        let safari = app_item(&crate::search::Entry::new(
+            "Safari".into(),
+            "/Applications/Safari.app".into(),
+        ));
+        assert_eq!(safari.title, "Safari");
+        assert_eq!(safari.subtitle, "应用程序");
+
+        let terminal = app_item(&crate::search::Entry::new(
+            "Terminal".into(),
+            "/System/Applications/Utilities/Terminal.app".into(),
+        ));
+        assert_eq!(terminal.title, "Terminal");
+        assert_eq!(terminal.subtitle, "系统应用  /  Utilities");
+
+        let calc = app_item(&crate::search::Entry::new(
+            "Calculator".into(),
+            "/System/Applications/Calculator.app".into(),
+        ));
+        assert_eq!(calc.title, "Calculator");
+        assert_eq!(calc.subtitle, "系统应用");
     }
 
     #[test]
@@ -495,13 +600,17 @@ mod tests {
 
     #[test]
     fn file_results_only_open_files() {
+        #[cfg(windows)]
+        let (dir, expected) = (r"C:\x", r"C:\x\a.txt");
+        #[cfg(not(windows))]
+        let (dir, expected) = ("/tmp/x", "/tmp/x/a.txt");
         let hits = vec![Hit {
             name: "a.txt".into(),
-            path: r"C:\x".into(),
+            path: dir.into(),
             ..Default::default()
         }];
         let items = file_items(&hits, Sort::Relevance);
-        assert_eq!(items[0].action, Action::Launch(r"C:\x\a.txt".into()));
+        assert_eq!(items[0].action, Action::Launch(expected.into()));
         assert!(file_items(&[], Sort::Relevance).is_empty());
     }
 

@@ -1,15 +1,23 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(windows)]
+const ENTRY: &str = "main.ps1";
+#[cfg(not(windows))]
+const ENTRY: &str = "main.py";
+
 fn fixture(root: &Path, folder: &str, id: &str, keyword: &str) -> PathBuf {
     let dir = root.join(folder);
     fs::create_dir(&dir).unwrap();
     let manifest = json!({
         "api_version": 1, "id": id, "name": "测试插件", "version": "1.0",
-        "entry": "main.ps1", "commands": [{"keyword": keyword, "title": "示例命令"}]
+        "entry": ENTRY, "commands": [{"keyword": keyword, "title": "示例命令"}]
     });
     fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
-    fs::write(dir.join("main.ps1"), "Set-Content ran.txt 'ran'").unwrap();
+    #[cfg(windows)]
+    fs::write(dir.join(ENTRY), "Set-Content ran.txt 'ran'").unwrap();
+    #[cfg(not(windows))]
+    fs::write(dir.join(ENTRY), "open('ran.txt', 'w').write('ran')\n").unwrap();
     dir
 }
 
@@ -25,9 +33,9 @@ fn discovery_does_not_run_code_and_permissions_are_specific_to_content_and_locat
     assert!(Catalog::load(tmp.path()).plugins[0].enabled(&enabled));
     assert!(first.toggle("test", &enabled).unwrap().is_empty());
     assert!(!dir.join("ran.txt").exists());
-    let file = dir.join("main.ps1");
+    let file = dir.join(ENTRY);
     let original = fs::read(&file).unwrap();
-    fs::write(&file, "different powershell").unwrap();
+    fs::write(&file, "different script").unwrap();
     assert!(!Catalog::load(tmp.path()).plugins[0].enabled(&enabled));
     assert!(first.plugins[0].verify().is_err());
     fs::write(&file, original).unwrap();
@@ -48,15 +56,15 @@ fn broken_manifests_are_diagnosed_without_hiding_healthy_plugins() {
     let invalid = fixture(root, "bad-json", "bad-json", "other");
     fs::write(invalid.join("plugin.json"), "[not JSON").unwrap();
     let missing = fixture(root, "missing", "missing", "other");
-    fs::remove_file(missing.join("main.ps1")).unwrap();
+    fs::remove_file(missing.join(ENTRY)).unwrap();
     let large = fixture(root, "large", "large", "other");
     fs::write(large.join("plugin.json"), vec![0; 65537]).unwrap();
     for (i, (field, value)) in [
         ("api_version", json!(2)),
-        ("entry", json!("../ok/main.ps1")),
+        ("entry", json!(format!("../ok/{ENTRY}"))),
         ("entry", json!(r"C:\outside.exe")),
-        ("entry", json!(r"..\ok\main.ps1")),
-        ("entry", json!("main.ps1:other.exe")),
+        ("entry", json!(format!(r"..\ok\{ENTRY}"))),
+        ("entry", json!(format!("{ENTRY}:other.exe"))),
         ("entry", json!("main.bat")),
         ("commands", json!([])),
         (
@@ -138,6 +146,19 @@ fn entries_are_regular_file_names_not_dos_devices_or_paths() {
         "main.ps1:more.exe",
         r"C:\tool.exe",
         "../tool.exe",
+        "CON.py",
+        "AUX.test.sh",
+        "PRN.zsh",
+        "Nul.bin",
+        "COM1.py",
+        "lpt2.sh",
+        "COM².bin",
+        "main.py:more.py",
+        "/usr/bin/tool.py",
+        "../tool.py",
+        "sub/tool.sh",
+        "a..b.py",
+        "main.bat",
     ] {
         let manifest = json!({
             "api_version": 1, "id": "test", "name": "test", "version": "1",
@@ -148,6 +169,42 @@ fn entries_are_regular_file_names_not_dos_devices_or_paths() {
             "{name}"
         );
     }
+
+    #[cfg(not(windows))]
+    {
+        for valid in ["main.py", "run.sh", "script.zsh", "tool.bin", "测试 程序.bin"] {
+            let manifest = json!({
+                "api_version": 1, "id": "test", "name": "test", "version": "1",
+                "entry": valid, "commands": [{"keyword": "abc", "title": "test"}]
+            });
+            assert!(
+                Manifest::parse(manifest.to_string().as_bytes()).is_ok(),
+                "{valid}"
+            );
+        }
+        for rejected in ["main.ps1", "tool.exe"] {
+            let manifest = json!({
+                "api_version": 1, "id": "test", "name": "test", "version": "1",
+                "entry": rejected, "commands": [{"keyword": "abc", "title": "test"}]
+            });
+            assert!(
+                Manifest::parse(manifest.to_string().as_bytes()).is_err(),
+                "{rejected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn engine_labels_match_supported_entry_extensions() {
+    assert_eq!(engine_label("tool.exe"), "EXE");
+    assert_eq!(engine_label("main.PS1"), "PowerShell");
+    assert_eq!(engine_label("main.py"), "Python");
+    assert_eq!(engine_label("run.sh"), "Shell");
+    assert_eq!(engine_label("run.zsh"), "Shell");
+    assert_eq!(engine_label("run.command"), "Shell");
+    assert_eq!(engine_label("native.bin"), "可执行文件");
+    assert_eq!(engine_label("native"), "可执行文件");
 }
 
 #[test]
@@ -193,7 +250,7 @@ fn wire_protocol_is_utf8_json_and_output_is_data_not_actions() {
 }
 
 #[test]
-#[ignore = "runs the bundled PowerShell example from an isolated plugin directory"]
+#[ignore = "runs the bundled example plugin from an isolated plugin directory"]
 fn live_powershell_example() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("临时 插件");
@@ -225,6 +282,11 @@ fn live_native_plugin_health_limits_and_cancellation() {
         sync::mpsc,
         time::{Duration, Instant},
     };
+    #[cfg(windows)]
+    let native_entry = "测试 程序.exe";
+    #[cfg(not(windows))]
+    let native_entry = "测试 程序.bin";
+
     let tmp = tempfile::tempdir().unwrap();
     let dir = fixture(tmp.path(), "native 测试", "native", "check");
     let path = dir.join("plugin.json");
@@ -232,7 +294,7 @@ fn live_native_plugin_health_limits_and_cancellation() {
         &path,
         fs::read_to_string(&path)
             .unwrap()
-            .replace("main.ps1", "测试 程序.exe"),
+            .replace(ENTRY, native_entry),
     )
     .unwrap();
     fs::write(dir.join("fixture.rs"), r##"
@@ -261,7 +323,7 @@ fn live_native_plugin_health_limits_and_cancellation() {
         std::process::Command::new("rustc")
             .arg(dir.join("fixture.rs"))
             .arg("-o")
-            .arg(dir.join("测试 程序.exe"))
+            .arg(dir.join(native_entry))
             .status()
             .unwrap()
             .success()
