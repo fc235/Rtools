@@ -5,12 +5,15 @@ use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use pinyin::ToPinyinMulti;
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-/// Only accept local drive paths here. Never interpret pasted text as a command,
+/// Only accept local paths here. Never interpret pasted text as a command,
 /// a device name, a network share or an NTFS alternate data stream.
+#[cfg(windows)]
 pub fn local_path(input: &str) -> Option<&Path> {
     let text = input.trim();
     let text = text
@@ -24,6 +27,38 @@ pub fn local_path(input: &str) -> Option<&Path> {
     .then_some(path)
 }
 
+/// Only accept absolute local POSIX paths here.
+#[cfg(not(windows))]
+pub fn local_path(input: &str) -> Option<&Path> {
+    let text = input.trim();
+    let text = text
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(text);
+    let path = Path::new(text);
+    (text.starts_with('/')
+        && path.is_absolute()
+        && !text.contains(['"', '\0', '\n', '\r', '*', '?']))
+    .then_some(path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_app_bundle(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && path.is_dir()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_app_bundle(_path: &Path) -> bool {
+    false
+}
+
+pub fn is_launchable_target(path: &Path) -> bool {
+    is_app_bundle(path) || (executable(path) && path.is_file())
+}
+
+#[cfg(windows)]
 pub fn executable(path: &Path) -> bool {
     path.extension()
         .and_then(|v| v.to_str())
@@ -34,11 +69,54 @@ pub fn executable(path: &Path) -> bool {
         })
 }
 
+#[cfg(not(windows))]
+pub fn executable(path: &Path) -> bool {
+    if has_app_extension(path) {
+        return true;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn has_app_extension(path: &Path) -> bool {
+    app_file(path)
+}
+
+#[cfg(not(windows))]
+fn has_app_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|ext| {
+            ["app", "command", "sh"]
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+#[cfg(windows)]
 pub fn app_file(path: &Path) -> bool {
     executable(path)
         || path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+}
+
+#[cfg(not(windows))]
+pub fn app_file(path: &Path) -> bool {
+    executable(path)
+}
+
+fn path_key(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.replace('/', r"\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_lowercase()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -53,7 +131,46 @@ pub struct Entry {
     added: bool,
 }
 
+#[cfg(target_os = "macos")]
+fn strip_app_suffix(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("app") => stem,
+        _ => name,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn localized_app_name(path_str: &str) -> Option<String> {
+    use objc2_foundation::{NSFileManager, NSString};
+
+    objc2::rc::autoreleasepool(|_| {
+        let manager = NSFileManager::defaultManager();
+        let ns_path = NSString::from_str(path_str);
+        let display = manager.displayNameAtPath(&ns_path).to_string();
+        let trimmed = strip_app_suffix(display.trim());
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 impl Entry {
+    #[cfg(target_os = "macos")]
+    pub fn local(path: &Path) -> Option<Self> {
+        let stem = path.file_stem()?.to_str()?;
+        let target = path.to_str()?.to_owned();
+        if is_app_bundle(path)
+            && let Some(localized) = localized_app_name(&target)
+        {
+            let entry = Self::new(localized.clone(), target);
+            return Some(if localized.eq_ignore_ascii_case(stem) {
+                entry
+            } else {
+                entry.with_alias(stem)
+            });
+        }
+        Some(Self::new(stem.to_owned(), target))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn local(path: &Path) -> Option<Self> {
         let name = path.file_stem()?.to_str()?;
         Some(Self::new(name.to_owned(), path.to_str()?.to_owned()))
@@ -76,6 +193,27 @@ impl Entry {
             discovered: false,
             added: false,
         }
+    }
+
+    /// Add an alternate searchable name (for example the English bundle stem
+    /// alongside a localized macOS app display name).
+    pub fn with_alias(mut self, alias: &str) -> Self {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            return self;
+        }
+        let lower = alias.to_lowercase();
+        if !self.keys.contains(&lower) {
+            self.keys.push(lower);
+        }
+        for (full, initials) in pinyin_variants(alias) {
+            for k in [full, initials] {
+                if !k.is_empty() && !self.keys.contains(&k) {
+                    self.keys.push(k);
+                }
+            }
+        }
+        self
     }
 
     pub fn is_store_app(&self) -> bool {
@@ -145,20 +283,19 @@ impl Index {
     /// Removing a path must not remove a shortcut or app already in that batch.
     pub fn set_app_files(&mut self, files: &[PathBuf]) {
         self.entries.truncate(self.scanned);
-        let key = |path: &str| path.replace('/', r"\").to_lowercase();
         let mut remaining: HashSet<_> = files
             .iter()
             .filter_map(|p| p.to_str().and_then(local_path))
             .filter(|p| app_file(p))
-            .map(|p| key(p.to_str().unwrap()))
+            .map(|p| path_key(p.to_str().unwrap()))
             .collect();
         for e in &mut self.entries {
-            e.added = !remaining.is_empty() && remaining.remove(&key(&e.target));
+            e.added = !remaining.is_empty() && remaining.remove(&path_key(&e.target));
         }
         for path in files {
             if let Some(text) = path.to_str()
-                && remaining.remove(&key(text))
-                && path.is_file()
+                && remaining.remove(&path_key(text))
+                && (is_launchable_target(path) || (app_file(path) && path.is_file()))
                 && let Some(mut entry) = Entry::local(path)
             {
                 entry.added = true;
@@ -175,7 +312,9 @@ impl Index {
         // Recognize an explicit launchable extension, including shortcuts.
         // The extension is a type filter and is removed before matching the
         // display name or its pinyin keys.
-        let ext = app_file(Path::new(&q)).then(|| q.rsplit_once('.').unwrap());
+        let ext = has_app_extension(Path::new(&q))
+            .then(|| q.rsplit_once('.'))
+            .flatten();
         let q = ext.map_or(q.as_str(), |(stem, _)| stem);
         if q.is_empty() || q.contains(['\\', '/', ':', '"']) {
             return Vec::new();
@@ -239,7 +378,15 @@ impl Index {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Shortcut,
+    User,
+    Automatic,
+}
+
 /// Resolve redirected folders (including OneDrive desktops) using the Windows Shell.
+#[cfg(windows)]
 pub fn shortcuts() -> Vec<Entry> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::UI::Shell::{
@@ -267,13 +414,31 @@ pub fn shortcuts() -> Vec<Entry> {
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Shortcut,
-    User,
-    Automatic,
+/// Scan standard macOS application folders.
+#[cfg(target_os = "macos")]
+pub fn shortcuts() -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    for root in roots {
+        walk(&root, 2, Source::Shortcut, &mut out);
+    }
+    dedup(&mut out);
+    out
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn shortcuts() -> Vec<Entry> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 pub fn include_local(entries: &mut Vec<Entry>, dirs: &[PathBuf]) {
     for dir in dirs {
         walk(dir, 32, Source::User, entries);
@@ -304,8 +469,32 @@ pub fn include_local(entries: &mut Vec<Entry>, dirs: &[PathBuf]) {
     dedup(entries);
 }
 
+#[cfg(target_os = "macos")]
+pub fn include_local(entries: &mut Vec<Entry>, dirs: &[PathBuf]) {
+    for dir in dirs {
+        walk(dir, 16, Source::User, entries);
+    }
+    let finder = Path::new("/System/Library/CoreServices/Finder.app");
+    if is_app_bundle(finder)
+        && let Some(entry) = Entry::local(finder)
+    {
+        entries.push(entry);
+    }
+    walk(
+        Path::new("/System/Library/CoreServices/Applications"),
+        1,
+        Source::Shortcut,
+        entries,
+    );
+    dedup(entries);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn include_local(_entries: &mut Vec<Entry>, _dirs: &[PathBuf]) {}
+
 /// Optional acceleration for portable apps on other drives. Only two fixed
 /// extension filters are sent to local Everything, never the launcher's input.
+#[cfg(windows)]
 pub fn include_discovered(entries: &mut Vec<Entry>) {
     let client = crate::platform::everything::Client::spawn();
     for extensions in ["bat;cmd", "exe"] {
@@ -327,6 +516,58 @@ pub fn include_discovered(entries: &mut Vec<Entry>) {
     dedup(entries);
 }
 
+/// Discover `.app` bundles outside standard directories via Spotlight (`mdfind`).
+#[cfg(target_os = "macos")]
+pub fn include_discovered(entries: &mut Vec<Entry>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let Ok(mut child) = Command::new("/usr/bin/mdfind")
+        .arg("kMDItemContentType == 'com.apple.application-bundle'")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let bytes = match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(bytes) => {
+            let _ = child.wait();
+            bytes
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+    };
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let line = line.trim();
+        if !line.is_empty() && is_app_bundle(Path::new(line)) {
+            add_discovered(line, entries);
+        }
+    }
+    dedup(entries);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn include_discovered(_entries: &mut Vec<Entry>) {}
+
+#[cfg(windows)]
 fn add_discovered(target: &str, entries: &mut Vec<Entry>) {
     let Some(path) = local_path(target) else {
         return;
@@ -369,6 +610,57 @@ fn add_discovered(target: &str, entries: &mut Vec<Entry>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn add_discovered(target: &str, entries: &mut Vec<Entry>) {
+    let Some(path) = local_path(target) else {
+        return;
+    };
+    if !executable(path) {
+        return;
+    }
+    let lower = target.to_lowercase();
+    if [
+        ".app/contents/",
+        "/.trash/",
+        "/node_modules/",
+        "/.git/",
+        "/library/developer/",
+        "/system/library/privateframeworks/",
+        "/system/library/frameworks/",
+        "/system/library/coreservices/",
+        "/system/library/extensionkit/",
+        "/system/library/input methods/",
+        "/system/library/services/",
+        "/system/cryptexes/",
+        "/system/volumes/",
+        "/target/debug/",
+        "/target/release/",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        return;
+    }
+    let Some(name) = Path::new(&lower).file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if is_noise(name)
+        || name.starts_with("unins")
+        || name.contains("crashpad")
+        || matches!(
+            name,
+            "update" | "updater" | "setup" | "install" | "uninst" | "helper" | "crashreporter"
+        )
+    {
+        return;
+    }
+    if let Some(mut entry) = Entry::local(path) {
+        entry.discovered = true;
+        entries.push(entry);
+    }
+}
+
+#[cfg(windows)]
 pub fn include_store_apps(entries: &mut Vec<Entry>) {
     for (name, app_id) in store_apps() {
         if !name.is_empty() && !is_noise(&name) {
@@ -378,12 +670,16 @@ pub fn include_store_apps(entries: &mut Vec<Entry>) {
     dedup(entries);
 }
 
+/// Mac App Store apps are already `.app` bundles under `/Applications`.
+#[cfg(not(windows))]
+pub fn include_store_apps(_entries: &mut Vec<Entry>) {}
+
 fn dedup(entries: &mut Vec<Entry>) {
     let mut names = HashSet::new();
     let mut paths = HashSet::new();
     entries.retain(|e| {
         if executable(Path::new(&e.target)) {
-            paths.insert(e.target.replace('/', r"\").to_lowercase())
+            paths.insert(path_key(&e.target))
         } else {
             names.insert(e.name.to_lowercase())
         }
@@ -400,6 +696,7 @@ fn is_noise(name: &str) -> bool {
 }
 
 /// Store apps have an AppUserModelID containing `!`. Desktop apps are already covered by shortcuts.
+#[cfg(windows)]
 fn store_apps() -> Vec<(String, String)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -424,6 +721,7 @@ fn store_apps() -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(windows)]
 fn walk(dir: &Path, depth: usize, source: Source, out: &mut Vec<Entry>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -466,10 +764,66 @@ fn walk(dir: &Path, depth: usize, source: Source, out: &mut Vec<Entry>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn walk(dir: &Path, depth: usize, source: Source, out: &mut Vec<Entry>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for item in rd.flatten() {
+        let path = item.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_app_bundle(&path) {
+            // Index `.app` bundles (including Cryptex symlinks like /Applications/Safari.app)
+            // directly and never recurse inside `.app/Contents/`.
+            if source == Source::Automatic {
+                if let Some(target) = path.to_str() {
+                    add_discovered(target, out);
+                }
+            } else if let Some(name) = path.file_stem().and_then(|s| s.to_str())
+                && (source != Source::Shortcut || !is_noise(name))
+                && let Some(entry) = Entry::local(&path)
+            {
+                out.push(entry);
+            }
+            continue;
+        }
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if depth > 0 {
+                walk(&path, depth - 1, source, out);
+            }
+            continue;
+        }
+        if source == Source::Automatic {
+            if let Some(target) = path.to_str() {
+                add_discovered(target, out);
+            }
+            continue;
+        }
+        if !executable(&path) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if source == Source::Shortcut && is_noise(name) {
+            continue;
+        }
+        if let Some(entry) = Entry::local(&path) {
+            out.push(entry);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn dropped_files_are_immediate_deduplicated_and_removable_without_a_rescan() {
         let dir = tempfile::tempdir().unwrap();
@@ -506,6 +860,45 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dropped_files_are_immediate_deduplicated_and_removable_without_a_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("任务.sh");
+        let bundle = dir.path().join("同名.app");
+        let command = dir.path().join("工具.command");
+        let ignored = dir.path().join("ignored.txt");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(&command, "#!/bin/sh\n").unwrap();
+        std::fs::write(&ignored, "plain text").unwrap();
+        let paths = [script, bundle, command, ignored];
+        let mut index = Index::new(vec![
+            Entry::local(&paths[0]).unwrap(),
+            Entry::new("同名".into(), "/Other/同名.app".into()),
+        ]);
+        let usage = HashMap::new();
+        index.set_app_files(&paths);
+        assert_eq!(index.len(), 4);
+        assert_eq!(index.search("rw.sh", 5, &usage).len(), 1);
+        assert_eq!(index.search("gj.command", 5, &usage).len(), 1);
+        assert_eq!(
+            index.search("tm.app", 5, &usage)[0].target,
+            paths[1].to_str().unwrap()
+        );
+        assert_eq!(
+            index.search("gj", 5, &usage)[0].target,
+            paths[2].to_str().unwrap()
+        );
+        index.set_app_files(&paths);
+        assert_eq!(index.len(), 4);
+        index.set_app_files(&[]);
+        assert_eq!(index.len(), 2);
+        assert!(index.search("gj", 5, &usage).is_empty());
+        assert_eq!(index.search("tm.app", 5, &usage)[0].target, "/Other/同名.app");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn extra_apps_do_not_shadow_start_menu_or_explicit_folders() {
         let mut entries = vec![
@@ -537,6 +930,40 @@ mod tests {
         assert!(idx.search("editor.bat", 6, &usage).is_empty());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extra_apps_do_not_shadow_start_menu_or_explicit_folders() {
+        let mut entries = vec![
+            Entry::new("Editor".into(), "/Applications/Editor.app".into()),
+            Entry::new("Editor".into(), "/Users/me/Editor.sh".into()),
+        ];
+        for path in [
+            "/opt/Tools/Editor.app",
+            "/users/me/editor.SH",
+            "/opt/Tools/Editor.txt",
+            "/opt/Tools/update.app",
+            "/opt/Tools/Uninstall.app",
+            "/Users/me/.Trash/Editor.app",
+            "/Users/me/node_modules/Editor.sh",
+            "/Applications/Suite.app/Contents/Helpers/Editor.app",
+            "relative/Editor.app",
+        ] {
+            add_discovered(path, &mut entries);
+        }
+        dedup(&mut entries);
+        let idx = Index::new(entries);
+        assert_eq!(idx.len(), 3);
+        let usage = HashMap::new();
+        let apps = idx.search("Editor", 6, &usage);
+        assert_eq!(apps[0].target, "/Applications/Editor.app");
+        assert_eq!(
+            idx.search("editor.sh", 6, &usage)[0].target,
+            "/Users/me/Editor.sh"
+        );
+        assert!(idx.search("editor.command", 6, &usage).is_empty());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn direct_names_beat_fuzzy_or_initials_matches_and_short_queries_avoid_random_scripts() {
         let mut apps = vec![
@@ -563,6 +990,34 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_names_beat_fuzzy_or_initials_matches_and_short_queries_avoid_random_scripts() {
+        let mut apps = vec![
+            Entry::new("Deploy Agent".into(), "/Users/me/Tools/Deploy Agent.sh".into()),
+            Entry::new("Chrome Beta".into(), "/Applications/Chrome Beta.app".into()),
+        ];
+        for path in [
+            "/opt/local/deploy.sh",
+            "/opt/Software/chrome.app",
+            "/opt/local/archive-cache-reset.command",
+        ] {
+            add_discovered(path, &mut apps);
+        }
+        let index = Index::new(apps);
+        let usage = HashMap::new();
+        assert_eq!(index.search("deploy.sh", 6, &usage)[0].name, "deploy");
+        assert_eq!(index.search("chrome", 6, &usage)[0].name, "chrome");
+        assert!(index.search("ahvt", 6, &usage).is_empty());
+        assert!(
+            index
+                .search("a", 6, &usage)
+                .iter()
+                .all(|a| a.name != "archive-cache-reset")
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     #[ignore = "requires a running Everything index"]
     fn live_executable_index() {
@@ -589,6 +1044,22 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Spotlight index"]
+    fn live_executable_index() {
+        let mut apps = Vec::new();
+        let start = std::time::Instant::now();
+        include_discovered(&mut apps);
+        eprintln!(
+            "Discovered {} macOS applications in {:?}",
+            apps.len(),
+            start.elapsed()
+        );
+        assert!(apps.iter().all(|entry| is_app_bundle(Path::new(&entry.target))));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn portable_programs_are_discovered_by_stem_extension_and_pinyin_without_running_them() {
         let dir = std::env::temp_dir().join(format!("rtools-index-{}", std::process::id()));
@@ -624,6 +1095,83 @@ mod tests {
             assert_eq!(hits[0].target, nested.join("任务.BAT").to_string_lossy());
         }
         assert_eq!(index.search("zdy.cmd", 8, &usage).len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn portable_programs_are_discovered_by_stem_extension_and_pinyin_without_running_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("免安装 程序");
+        std::fs::create_dir(&nested).unwrap();
+        for p in ["任务.SH", "自定义.CoMmAnD", "other.txt", "setup.sh.bak"] {
+            std::fs::write(nested.join(p), "#!/bin/sh\necho sentinel > ran.txt\n").unwrap();
+        }
+        let nested_app = nested.join("任务.app");
+        let helper_dir = nested_app.join("Contents").join("Helpers");
+        std::fs::create_dir_all(helper_dir.join("InnerHelper.app")).unwrap();
+        std::fs::create_dir(dir.path().join("任务.app")).unwrap();
+        let mut entries = vec![];
+        walk(dir.path(), 4, Source::User, &mut entries);
+        walk(&nested, 2, Source::User, &mut entries);
+        dedup(&mut entries);
+        let index = Index::new(entries);
+        assert!(!nested.join("ran.txt").exists());
+        let usage = HashMap::new();
+        assert_eq!(index.len(), 4);
+        assert!(index.search("InnerHelper", 8, &usage).is_empty());
+        for q in ["任务", "renwu", "rw"] {
+            assert_eq!(index.search(q, 8, &usage).len(), 3, "{q}");
+        }
+        assert_eq!(index.search("任务.app", 8, &usage).len(), 2);
+        for q in ["任务.sh", "RenWu.Sh", "rw.sh"] {
+            let hits = index.search(q, 8, &usage);
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].target, nested.join("任务.SH").to_string_lossy());
+        }
+        assert_eq!(index.search("zdy.command", 8, &usage).len(), 1);
+    }
+
+    #[test]
+    fn localized_name_and_english_alias_both_match() {
+        let entry = Entry::new("日历".into(), "/System/Applications/Calendar.app".into())
+            .with_alias("Calendar");
+        let index = Index::new(vec![entry]);
+        let none = HashMap::new();
+        for q in ["日历", "rili", "rl", "calendar", "cal"] {
+            let hits = index.search(q, 5, &none);
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].name, "日历");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn app_bundle_and_launchable_target_classification() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Sample.app");
+        std::fs::create_dir(&bundle).unwrap();
+        let plain_dir = dir.path().join("Folder");
+        std::fs::create_dir(&plain_dir).unwrap();
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let bin = dir.path().join("tool");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, "hi").unwrap();
+
+        assert!(is_app_bundle(&bundle));
+        assert!(is_launchable_target(&bundle));
+        assert!(!is_app_bundle(&plain_dir));
+        assert!(!is_launchable_target(&plain_dir));
+        assert!(!is_app_bundle(&script));
+        assert!(is_launchable_target(&script));
+        assert!(executable(&bin));
+        assert!(is_launchable_target(&bin));
+        assert!(!executable(&txt));
+        assert!(!is_launchable_target(&txt));
     }
 
     fn idx() -> Index {

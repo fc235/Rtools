@@ -2,6 +2,7 @@
 use super::*;
 use egui::{Event, Key};
 
+#[cfg(windows)]
 mod windows_clipboard;
 
 struct Launcher {
@@ -253,6 +254,7 @@ fn drag_panel_leaves_text_selection_buttons_and_sliders_alone() {
     assert_ne!(ui.app.settings.shortcuts.hold_ms, 500);
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "briefly focuses native Windows test controls for UI Automation"]
 fn live_middle_selection() {
@@ -334,7 +336,7 @@ fn live_middle_selection() {
                 null(),
             );
             assert!(!w.is_null());
-            window::force_foreground(hwnd);
+            window::force_foreground(hwnd as isize);
             SetFocus(w);
             if class == "EDIT" {
                 SendMessageW(w, EM_SETSEL, 0, selection_end);
@@ -397,7 +399,7 @@ fn live_middle_selection() {
                     sent = false;
                     focused_since = Instant::now();
                     if last_activation.elapsed() >= Duration::from_millis(500) {
-                        window::force_foreground(hwnd);
+                        window::force_foreground(hwnd as isize);
                         last_activation = Instant::now();
                     }
                 } else if !sent && focused_since.elapsed() >= Duration::from_millis(500) {
@@ -668,7 +670,7 @@ fn selection_filter_click_and_alt_two_use_the_edited_text() {
     assert!(!ui.app.panel.editing);
     let events = keystroke(Key::Num2).map(|mut e| {
         if let Event::Key { modifiers, .. } = &mut e {
-            *modifiers = egui::Modifiers::ALT;
+            *modifiers = QUICK_SELECT_MOD;
         }
         e
     });
@@ -734,6 +736,9 @@ fn middle_button_is_independent_of_the_translation_shortcut() {
     assert_eq!(ui.app.translate_label, "未启用");
     ui.app.hotkeys.active.translate = Some(hotkeys::parse("Alt+Q").unwrap());
     ui.app.update_labels();
+    #[cfg(target_os = "macos")]
+    assert_eq!(ui.app.translate_label, "Option+Q");
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(ui.app.translate_label, "Alt+Q");
 }
 
@@ -837,6 +842,9 @@ fn manage_plugins_save_reload_and_disable_in_isolated_profile() {
     ui.click(597., 27.);
     ui.click(470., 27.); // install example
     ui.wait_for_plugins();
+    #[cfg(target_os = "macos")]
+    assert!(root.join("text-tools/main.py").is_file());
+    #[cfg(not(target_os = "macos"))]
     assert!(root.join("text-tools/main.ps1").is_file());
     assert_eq!(ui.app.plugins.catalog.plugins.len(), 1);
     assert!(ui.app.store.enabled_plugins.is_empty());
@@ -1297,7 +1305,7 @@ fn settings_open_only_on_demand_and_escape_restores_the_search_bar() {
     let mut keys = keystroke(Key::Comma);
     for event in &mut keys {
         if let Event::Key { modifiers, .. } = event {
-            *modifiers = egui::Modifiers::CTRL;
+            *modifiers = egui::Modifiers::COMMAND;
         }
     }
     ui.frame(keys.into());
@@ -1352,6 +1360,32 @@ fn recording_only_updates_the_draft_and_escape_cancels_one_level_at_a_time() {
         hotkeys::parse(ui.app.settings.shortcuts.translate.as_deref().unwrap()).unwrap(),
         hotkeys::parse("Ctrl+Shift+U").unwrap()
     );
+    #[cfg(target_os = "macos")]
+    {
+        ui.app.settings.recording = Some(settings::Slot::Show);
+        ui.frame(vec![Event::Key {
+            key: Key::SuperLeft,
+            physical_key: Some(Key::SuperLeft),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND,
+        }]);
+        assert!(ui.app.settings.recording.is_some());
+        assert!(ui.app.settings.error.is_none());
+        let mut cmd_chord = keystroke(Key::K);
+        for event in &mut cmd_chord {
+            if let Event::Key { modifiers, .. } = event {
+                *modifiers =
+                    egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            }
+        }
+        ui.frame(cmd_chord.into());
+        assert!(ui.app.settings.recording.is_none());
+        assert_eq!(
+            hotkeys::parse(ui.app.settings.shortcuts.show.as_deref().unwrap()).unwrap(),
+            hotkeys::parse("meta+shift+K").unwrap()
+        );
+    }
     ui.app.settings.shortcuts.middle_panel = false;
     ui.press(Key::Escape);
     ui.assert_input("");
@@ -1438,9 +1472,13 @@ fn tray_commands_reopen_hidden_panel_keep_settings_draft_and_quit() {
         .unwrap();
     ui.focus_frame(true, Default::default());
     assert_eq!(ui.app.view, View::Settings);
+    #[cfg(target_os = "macos")]
+    const TRAY_LABEL: &str = "显示菜单栏图标";
+    #[cfg(not(target_os = "macos"))]
+    const TRAY_LABEL: &str = "显示系统托盘图标";
     let (_, pos) = rendered_text(&mut ui)
         .into_iter()
-        .find(|(s, _)| s == "显示系统托盘图标")
+        .find(|(s, _)| s == TRAY_LABEL)
         .unwrap();
     ui.click(716., pos.y);
     assert!(!ui.app.settings.show_tray_icon);
@@ -1493,7 +1531,6 @@ fn startup_toggle_is_a_draft_until_saved() {
 fn startup_save_and_rollback_in_isolated_profile() {
     use crate::platform::startup;
     use std::{env, fs};
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
     const PROFILE: &str = "RTOOLS_STARTUP_TEST_PROFILE";
     let Some(profile) = env::var_os(PROFILE) else {
         let tmp = tempfile::tempdir().unwrap();
@@ -1507,10 +1544,25 @@ fn startup_save_and_rollback_in_isolated_profile() {
             .env("APPDATA", tmp.path())
             .spawn()
             .unwrap();
+        #[cfg(windows)]
         let key = platform::wide(&format!(r"Software\rtools-test-{}", child.id()));
+        #[cfg(target_os = "macos")]
+        let plist =
+            std::env::temp_dir().join(format!("rtools-startup-test-{}.plist", child.id()));
         let result = child.wait_with_output().unwrap();
-        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
-        assert!(result.status.success());
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyW};
+            RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr());
+        }
+        #[cfg(target_os = "macos")]
+        let _ = fs::remove_file(plist);
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         return;
     };
     assert_eq!(env::var_os("APPDATA"), Some(profile));
@@ -1603,8 +1655,25 @@ fn live_save_settings_and_index_a_custom_folder() {
     assert_eq!(env::var_os("APPDATA").as_ref(), Some(&root));
     let folder = PathBuf::from(root).join("快捷工具");
     fs::create_dir(&folder).unwrap();
-    let script = folder.join("本地验证7726.Bat");
+    #[cfg(target_os = "macos")]
+    let (script_name, script_query, expected_label) = (
+        "本地验证7726.sh",
+        "bdyz7726.sh",
+        "Ctrl+Option+Shift+F20",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (script_name, script_query, expected_label) = (
+        "本地验证7726.Bat",
+        "bdyz7726.bat",
+        "Ctrl+Alt+Shift+F20",
+    );
+    let script = folder.join(script_name);
     fs::write(&script, "@rem Test only, do not execute").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut ui = Launcher::new();
     let (tx, rx) = mpsc::channel();
     ui.app.middle = Some(tx);
@@ -1630,7 +1699,7 @@ fn live_save_settings_and_index_a_custom_folder() {
     assert_eq!(ui.app.settings.dirs, std::slice::from_ref(&folder));
     ui.click(685., ui.app.last_height - 30.);
     ui.assert_input("");
-    assert_eq!(ui.app.show_label, "Ctrl+Alt+Shift+F20");
+    assert_eq!(ui.app.show_label, expected_label);
     assert!(ui.app.hotkeys.active.translate.is_none());
     assert_eq!(ui.app.translate_label, "未启用");
     assert_eq!(
@@ -1644,7 +1713,7 @@ fn live_save_settings_and_index_a_custom_folder() {
     assert_eq!(saved.app_dirs, [folder]);
     assert_eq!(saved.shortcuts, ui.app.store.shortcuts);
     assert_eq!(saved.usage["wx.lnk"], 12);
-    ui.type_text("bdyz7726.bat");
+    ui.type_text(script_query);
     let start = Instant::now();
     while ui.app.index_rx.is_some() {
         assert!(start.elapsed() < Duration::from_secs(15));
@@ -1826,8 +1895,18 @@ fn sorting_holds_window_height_while_previous_items_are_no_longer_actionable() {
 #[test]
 fn local_app_drops_reject_duplicates_and_cancel_discards_changes() {
     let root = tempfile::tempdir().unwrap();
-    let app = root.path().join("本地 工具.cmd");
-    std::fs::write(&app, "").unwrap();
+    #[cfg(target_os = "macos")]
+    let app = {
+        let path = root.path().join("本地 工具.app");
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    #[cfg(not(target_os = "macos"))]
+    let app = {
+        let path = root.path().join("本地 工具.cmd");
+        std::fs::write(&path, "").unwrap();
+        path
+    };
     let mut ui = Launcher::new();
     ui.app.open_settings(&ui.ctx);
     ui.frame(vec![]);
@@ -1867,7 +1946,14 @@ fn blur_then_hotkey_restores_file_search_without_retyping() {
     assert!(!ui.app.visible);
     let key = hotkeys::parse("Alt+Space").unwrap();
     ui.app.hotkeys.active.show = Some(key);
-    ui.app.sender.send(Signal::Hotkey(key.id(), 123)).unwrap();
+    #[cfg(target_os = "macos")]
+    let other_fg = (std::process::id() as isize).wrapping_add(1);
+    #[cfg(not(target_os = "macos"))]
+    let other_fg = 123;
+    ui.app
+        .sender
+        .send(Signal::Hotkey(key.id(), other_fg))
+        .unwrap();
     ui.focus_frame(false, Default::default());
     ui.focus_frame(true, Default::default());
     assert_eq!(ui.app.view, View::Files);
@@ -1877,10 +1963,19 @@ fn blur_then_hotkey_restores_file_search_without_retyping() {
     assert_eq!(ui.app.file_options.category, files::Category::Document);
     assert_eq!(ui.app.file_options.sort, everything::Sort::Created);
     assert!(ui.app.file_options.descending);
+    #[cfg(target_os = "macos")]
+    let self_fg = std::process::id() as isize;
+    #[cfg(not(target_os = "macos"))]
+    let self_fg = {
+        ui.app.hwnd = 1;
+        1
+    };
     ui.app
         .sender
-        .send(Signal::Hotkey(key.id(), ui.app.hwnd))
+        .send(Signal::Hotkey(key.id(), self_fg))
         .unwrap();
+    ui.app.handle_signals(&ui.ctx);
+    ui.app.hwnd = 0;
     ui.focus_frame(false, Default::default());
     assert!(!ui.app.visible);
     ui.app.sender.send(Signal::Activate).unwrap();
@@ -1896,9 +1991,13 @@ fn opening_a_file_from_find_keeps_the_search_session_for_resume() {
     ui.type_text("find");
     ui.press(Key::Enter);
     ui.type_text("report");
+    #[cfg(target_os = "macos")]
+    let missing_path = "/__rtools_missing_report__";
+    #[cfg(not(target_os = "macos"))]
+    let missing_path = r"C:\__rtools_missing_report__.txt";
     ui.app.files = Files::Ready(vec![everything::Hit {
         name: "report.txt".into(),
-        path: r"C:\__rtools_missing_report__.txt".into(),
+        path: missing_path.into(),
         ..Default::default()
     }]);
     ui.app.refresh();
@@ -2037,16 +2136,43 @@ fn home_and_settings_drops_save_in_isolated_profile_without_executing() {
     };
     assert_eq!(env::var_os("APPDATA").as_ref(), Some(&root));
     let root = PathBuf::from(root);
-    let files = [
-        "便携验证7726.BAT",
-        "单独 应用.exe",
-        "工具快捷方式.lnk",
-        "无关文件.txt",
+    #[cfg(target_os = "macos")]
+    let (names, first_query, last_query) = (
+        [
+            "便携验证7726.SH",
+            "单独 应用.app",
+            "工具脚本.command",
+            "无关文件.txt",
+            "不要执行.sh",
+        ],
+        "bxyz7726.sh",
+        "不要执行.sh",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (names, first_query, last_query) = (
+        [
+            "便携验证7726.BAT",
+            "单独 应用.exe",
+            "工具快捷方式.lnk",
+            "无关文件.txt",
+            "不要执行.cmd",
+        ],
+        "bxyz7726.bat",
         "不要执行.cmd",
-    ]
-    .map(|name| root.join(name));
+    );
+    let files = names.map(|name| root.join(name));
     for f in &files {
+        #[cfg(target_os = "macos")]
+        if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
+            fs::create_dir(f).unwrap();
+            continue;
+        }
         fs::write(f, "@echo sentinel>ran.txt").unwrap();
+        #[cfg(unix)]
+        if f.extension().is_some_and(|e| !e.eq_ignore_ascii_case("txt")) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     let mut ui = Launcher::new();
     ui.app
@@ -2054,7 +2180,7 @@ fn home_and_settings_drops_save_in_isolated_profile_without_executing() {
         .enabled_plugins
         .insert("test".into(), "approved".into());
     ui.app.store.save().unwrap();
-    ui.type_text("bxyz7726.bat");
+    ui.type_text(first_query);
     assert!(ui.app.items.is_empty());
     ui.focus_frame(true, Default::default());
     // Failed persistence must leave the running index and profile intact.
@@ -2107,7 +2233,7 @@ fn home_and_settings_drops_save_in_isolated_profile_without_executing() {
     ui.click(685., ui.app.last_height - 30.);
     assert_eq!(store::Store::load().app_files.len(), 4);
     ui.assert_input("");
-    ui.type_text("不要执行.cmd");
+    ui.type_text(last_query);
     assert_eq!(ui.app.items.len(), 1);
     assert!(!root.join("ran.txt").exists());
     ui.app.open_settings(&ui.ctx);
@@ -2115,14 +2241,27 @@ fn home_and_settings_drops_save_in_isolated_profile_without_executing() {
     ui.click(700., 329.);
     ui.click(685., ui.app.last_height - 30.);
     assert_eq!(store::Store::load().app_files.len(), 3);
+    #[cfg(target_os = "macos")]
+    assert!(files.iter().all(|p| p.exists()));
+    #[cfg(not(target_os = "macos"))]
     assert!(files.iter().all(|p| p.is_file()));
 }
 
 #[test]
 fn settings_survives_external_file_drag_and_stages_the_drop() {
     let dir = tempfile::tempdir().unwrap();
-    let app = dir.path().join("便携工具.exe");
-    std::fs::write(&app, "").unwrap();
+    #[cfg(target_os = "macos")]
+    let app = {
+        let path = dir.path().join("便携工具.app");
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    #[cfg(not(target_os = "macos"))]
+    let app = {
+        let path = dir.path().join("便携工具.exe");
+        std::fs::write(&path, "").unwrap();
+        path
+    };
     let mut ui = Launcher::new();
     ui.click(700., 32.);
     ui.focus_frame(true, Default::default());
@@ -2150,6 +2289,9 @@ fn settings_survives_external_file_drag_and_stages_the_drop() {
     );
     ui.click(700., 329.);
     assert!(!ui.app.settings.modified(&ui.app.store));
+    #[cfg(target_os = "macos")]
+    assert!(app.is_dir());
+    #[cfg(not(target_os = "macos"))]
     assert!(app.is_file());
 }
 
@@ -2179,6 +2321,9 @@ fn spaces_in_commands_paths_calculations_files_and_ime_are_not_launches() {
         "/upper",
         "fy hello",
         "gg test",
+        #[cfg(target_os = "macos")]
+        "/Applications",
+        #[cfg(not(target_os = "macos"))]
         r"C:\Program",
     ] {
         ui.app.set_query(&ui.ctx, View::Apps, text.into());
@@ -2213,6 +2358,7 @@ fn spaces_in_commands_paths_calculations_files_and_ime_are_not_launches() {
     assert!(ui.app.visible);
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "launches only a self-created test fixture"]
 fn live_plain_space_opens_selected_app_but_ignores_pasted_spaces() {
@@ -2494,6 +2640,7 @@ fn aggregate_setting_cancel_and_empty_home() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn find_only_offers_official_download_when_everything_is_missing() {
     let mut ui = Launcher::new();
@@ -2531,6 +2678,24 @@ fn find_only_offers_official_download_when_everything_is_missing() {
     ui.assert_input("private report");
     assert!(matches!(ui.app.files, Files::Waiting { .. }));
     assert!(download(&mut ui).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn find_hides_everything_download_button_on_macos() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("private report");
+    ui.app.files = Files::Failed(everything::UNAVAILABLE);
+    assert!(
+        !rendered_text(&mut ui)
+            .into_iter()
+            .any(|(text, _)| text == "官网下载 Everything")
+    );
+    ui.press(Key::Enter);
+    ui.assert_input("private report");
+    assert!(matches!(ui.app.files, Files::Waiting { .. }));
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn with_messages(check: impl FnOnce(&IUIAutomation, &Capture, Point)) {
             SendMessageW(list, LB_ADDSTRING, 0, wide(s).as_ptr() as isize);
         }
         SendMessageW(list, LB_SETSEL, 1, 1);
-        window::force_foreground(hwnd);
+        window::force_foreground(hwnd as isize);
         SetFocus(compose);
         SendMessageW(message, EM_SETSEL, 4, 11);
         SendMessageW(password, EM_SETSEL, 0, -1);

@@ -114,6 +114,10 @@ impl Draft {
                         if modifiers.shift {
                             spec.push_str("shift+");
                         }
+                        #[cfg(target_os = "macos")]
+                        if modifiers.mac_cmd {
+                            spec.push_str("meta+");
+                        }
                         spec.push_str(match key {
                             Key::OpenBracket => "[",
                             Key::CloseBracket => "]",
@@ -375,23 +379,30 @@ impl App {
         ui.add_space(8.);
         divider(ui, &p);
         ui.add_space(8.);
+        #[cfg(target_os = "macos")]
+        const TRAY_LABEL: &str = "显示菜单栏图标";
+        #[cfg(not(target_os = "macos"))]
+        const TRAY_LABEL: &str = "显示系统托盘图标";
         let r = heading(
             ui,
             &p,
-            "显示系统托盘图标",
+            TRAY_LABEL,
             "左键打开面板，右键可进入设置或退出",
         );
-        toggle(ui, &p, r, "显示系统托盘图标", &mut draft.show_tray_icon);
+        toggle(ui, &p, r, TRAY_LABEL, &mut draft.show_tray_icon);
         if draft.saved_startup.is_some() {
-            let r = heading(ui, &p, "开机启动", "登录 Windows 后在后台运行，不弹出面板");
+            #[cfg(target_os = "macos")]
+            const STARTUP_NOTE: &str = "登录 macOS 后在后台运行，不弹出面板";
+            #[cfg(not(target_os = "macos"))]
+            const STARTUP_NOTE: &str = "登录 Windows 后在后台运行，不弹出面板";
+            let r = heading(ui, &p, "开机启动", STARTUP_NOTE);
             toggle(ui, &p, r, "开机启动", &mut draft.startup);
         } else {
-            heading(
-                ui,
-                &p,
-                "开机启动",
-                "无法读取启动项或存在同名项，请检查 Windows 启动设置",
-            );
+            #[cfg(target_os = "macos")]
+            const STARTUP_ERR: &str = "无法读取启动项或存在同名项，请检查登录项设置";
+            #[cfg(not(target_os = "macos"))]
+            const STARTUP_ERR: &str = "无法读取启动项或存在同名项，请检查 Windows 启动设置";
+            heading(ui, &p, "开机启动", STARTUP_ERR);
         }
         ui.add_space(8.);
         divider(ui, &p);
@@ -437,7 +448,7 @@ impl App {
         if back.clicked() || cancel.clicked() {
             self.close_settings(ctx);
         } else if (save.clicked()
-            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)))
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)))
             && let Err(err) = self.save_settings(ctx)
         {
             self.settings.error = Some(err);
@@ -588,8 +599,11 @@ impl Draft {
         } else {
             (p.chip, p.text)
         };
-        let response = button(ui, rect, &label, bg, fg)
-            .on_hover_text("按 Ctrl 或 Alt 加其他键，或单独使用功能键");
+        #[cfg(target_os = "macos")]
+        const KEY_HOVER: &str = "按 Cmd、Option 或 Ctrl 加其他键，或单独使用功能键";
+        #[cfg(not(target_os = "macos"))]
+        const KEY_HOVER: &str = "按 Ctrl 或 Alt 加其他键，或单独使用功能键";
+        let response = button(ui, rect, &label, bg, fg).on_hover_text(KEY_HOVER);
         if response.clicked() {
             self.recording = (!recording).then_some(slot);
             self.error = None;

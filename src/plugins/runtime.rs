@@ -1,18 +1,22 @@
 //! One invocation = one process. Arguments are never part of a command line.
 use super::Plugin;
 use serde::Deserialize;
+#[cfg(windows)]
 use std::{
-    io::{Read, Write},
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::PathBuf,
-    process::{Command, Stdio},
+};
+use std::{
+    io::{Read, Write},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::{
     JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -58,6 +62,7 @@ pub(super) fn parse_reply(bytes: &[u8]) -> Result<String, String> {
 
 // The job is for cleanup, not a sandbox. Closing its last handle stops the
 // associated processes even on cancellation, early returns or launcher exit.
+#[cfg(windows)]
 fn cleanup_job() -> Result<OwnedHandle, String> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -93,6 +98,7 @@ fn capture(pipe: impl Read + Send + 'static, limit: usize) -> mpsc::Receiver<Vec
     rx
 }
 
+#[cfg(windows)]
 fn program(plugin: &Plugin) -> Result<Command, String> {
     let entry = plugin.dir.join(&plugin.meta.entry);
     if plugin.meta.entry.to_ascii_lowercase().ends_with(".exe") {
@@ -110,19 +116,46 @@ fn program(plugin: &Plugin) -> Result<Command, String> {
     Ok(ps)
 }
 
-pub(super) fn execute(
-    plugin: &Plugin,
-    command: &str,
-    input: &str,
-    cancelled: &mpsc::Receiver<()>,
-    timeout: Duration,
-) -> Result<String, String> {
-    let _entry = plugin.verify()?;
-    if cancelled.try_recv() != Err(mpsc::TryRecvError::Empty) {
-        return Err(CANCELLED.into());
-    }
+#[cfg(not(windows))]
+fn program(plugin: &Plugin) -> Result<Command, String> {
+    let entry = plugin.dir.join(&plugin.meta.entry);
+    let ext = plugin
+        .meta
+        .entry
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase());
+    // Never resolve interpreters relative to the plugin or via PATH.
+    let cmd = match ext.as_deref() {
+        Some("py") => {
+            let mut c = Command::new("/usr/bin/python3");
+            c.arg(&entry);
+            c
+        }
+        Some("sh") => {
+            let mut c = Command::new("/bin/sh");
+            c.arg(&entry);
+            c
+        }
+        Some("zsh") => {
+            let mut c = Command::new("/bin/zsh");
+            c.arg(&entry);
+            c
+        }
+        Some("bin") => Command::new(&entry),
+        _ => return Err("不支持的插件入口类型".into()),
+    };
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+struct ManagedChild {
+    _job: OwnedHandle,
+    child: Child,
+}
+
+#[cfg(windows)]
+fn spawn_managed(plugin: &Plugin) -> Result<ManagedChild, String> {
     let job = cleanup_job()?;
-    let start = Instant::now();
     let mut child = program(plugin)?
         .current_dir(&plugin.dir)
         .creation_flags(CREATE_NO_WINDOW)
@@ -138,11 +171,86 @@ pub(super) fn execute(
         let _ = child.kill();
         return Err("无法管理插件进程，已终止运行".into());
     }
+    Ok(ManagedChild { _job: job, child })
+}
+
+#[cfg(not(windows))]
+struct CleanupGroup(libc::pid_t);
+
+#[cfg(not(windows))]
+impl CleanupGroup {
+    fn kill(&mut self) {
+        if self.0 > 0 {
+            // SAFETY: `self.0` is the positive process group ID created via
+            // `process_group(0)` for this child invocation. Sending SIGKILL kills
+            // the child and any descendant processes in its process group.
+            unsafe {
+                libc::killpg(self.0, libc::SIGKILL);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for CleanupGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(not(windows))]
+struct ManagedChild {
+    group: CleanupGroup,
+    child: Child,
+}
+
+#[cfg(not(windows))]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        // Kill the process group first so `wait()` never blocks on timeout or cancellation.
+        self.group.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(not(windows))]
+fn spawn_managed(plugin: &Plugin) -> Result<ManagedChild, String> {
+    use std::os::unix::process::CommandExt;
+
+    let child = program(plugin)?
+        .current_dir(&plugin.dir)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动插件：{e}"))?;
+    let pgid = child.id() as libc::pid_t;
+    Ok(ManagedChild {
+        group: CleanupGroup(pgid),
+        child,
+    })
+}
+
+pub(super) fn execute(
+    plugin: &Plugin,
+    command: &str,
+    input: &str,
+    cancelled: &mpsc::Receiver<()>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let _entry = plugin.verify()?;
+    if cancelled.try_recv() != Err(mpsc::TryRecvError::Empty) {
+        return Err(CANCELLED.into());
+    }
+    let start = Instant::now();
+    let mut managed = spawn_managed(plugin)?;
     // Use separate bounded readers and a writer: even a plugin that fills a
     // pipe before consuming its input must not block the timeout loop.
-    let stdout = capture(child.stdout.take().unwrap(), MAX_OUTPUT);
-    let stderr = capture(child.stderr.take().unwrap(), 4096);
-    let mut stdin = child.stdin.take().unwrap();
+    let stdout = capture(managed.child.stdout.take().unwrap(), MAX_OUTPUT);
+    let stderr = capture(managed.child.stderr.take().unwrap(), 4096);
+    let mut stdin = managed.child.stdin.take().unwrap();
     let bytes = request(command, input);
     thread::spawn(move || {
         let _ = stdin.write_all(&bytes);
@@ -157,7 +265,11 @@ pub(super) fn execute(
             }
             output = Some(buf);
         }
-        if let Some(status) = child.try_wait().map_err(|e| format!("插件状态异常：{e}"))? {
+        if let Some(status) = managed
+            .child
+            .try_wait()
+            .map_err(|e| format!("插件状态异常：{e}"))?
+        {
             break status;
         }
         if start.elapsed() >= timeout {
@@ -170,7 +282,7 @@ pub(super) fn execute(
             return Err(CANCELLED.into());
         }
     };
-    drop(job);
+    drop(managed);
     let drain = Duration::from_millis(500);
     if !status.success() {
         let bytes = stderr.recv_timeout(drain).unwrap_or_default();

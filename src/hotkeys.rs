@@ -38,6 +38,22 @@ impl Hotkeys {
         self.change(config, false, save)
     }
 
+    pub fn needs_retry(&self, config: &Shortcuts) -> bool {
+        if self.manager.is_none() {
+            return false;
+        }
+        let show_ok = match &config.show {
+            Some(spec) => parse(spec).ok() == self.active.show,
+            None => self.active.show.is_some(),
+        };
+        let translate_ok = !config.keyboard_translation
+            || match &config.translate {
+                Some(spec) => parse(spec).ok() == self.active.translate,
+                None => self.active.translate.is_some(),
+            };
+        !show_ok || !translate_ok
+    }
+
     /// Recheck saved bindings without rewriting settings. This is used after
     /// startup fallback, because another application may release the saved
     /// key while rtools is still running.
@@ -85,12 +101,21 @@ impl Hotkeys {
 
 pub fn label(key: HotKey) -> String {
     let mut text = String::new();
-    for (flag, name) in [
+    #[cfg(target_os = "macos")]
+    let names = [
+        (Modifiers::CONTROL, "Ctrl+"),
+        (Modifiers::ALT, "Option+"),
+        (Modifiers::SHIFT, "Shift+"),
+        (Modifiers::META, "Cmd+"),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let names = [
         (Modifiers::CONTROL, "Ctrl+"),
         (Modifiers::ALT, "Alt+"),
         (Modifiers::SHIFT, "Shift+"),
         (Modifiers::META, "Win+"),
-    ] {
+    ];
+    for (flag, name) in names {
         if key.mods.contains(flag) {
             text.push_str(name);
         }
@@ -132,24 +157,43 @@ pub fn parse(spec: &str) -> Result<HotKey, String> {
             .mods
             .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
     {
+        #[cfg(target_os = "macos")]
+        return Err("请按 Cmd、Option 或 Ctrl 加其他键，也可以单独使用功能键".into());
+        #[cfg(not(target_os = "macos"))]
         return Err("请按 Ctrl 或 Alt 加其他键，也可以单独使用功能键".into());
     }
-    // In particular Ctrl+C must remain available for selection fallback.
-    if key.key == Code::F12
-        || [
-            "ctrl+c",
-            "ctrl+x",
-            "ctrl+v",
-            "ctrl+insert",
-            "ctrl+comma",
-            "ctrl+enter",
-            "alt+f4",
-            "alt+tab",
-            "ctrl+alt+delete",
-        ]
-        .iter()
-        .any(|s| s.parse::<HotKey>().ok() == Some(key))
-    {
+    // In particular Ctrl+C / Cmd+C must remain available for selection fallback.
+    #[cfg(target_os = "macos")]
+    const RESERVED: &[&str] = &[
+        "meta+c",
+        "meta+x",
+        "meta+v",
+        "meta+q",
+        "meta+w",
+        "meta+h",
+        "meta+tab",
+        "meta+comma",
+        "meta+enter",
+        "meta+space",
+        "ctrl+c",
+        "ctrl+x",
+        "ctrl+v",
+        "ctrl+comma",
+        "ctrl+enter",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const RESERVED: &[&str] = &[
+        "ctrl+c",
+        "ctrl+x",
+        "ctrl+v",
+        "ctrl+insert",
+        "ctrl+comma",
+        "ctrl+enter",
+        "alt+f4",
+        "alt+tab",
+        "ctrl+alt+delete",
+    ];
+    if key.key == Code::F12 || RESERVED.iter().any(|s| s.parse::<HotKey>().ok() == Some(key)) {
         return Err(format!("{} 是保留快捷键，请更换", label(key)));
     }
     Ok(key)
@@ -209,7 +253,11 @@ impl Bindings {
                     .find_map(|s| reserve(s).ok())
             };
             if next.show.is_none() {
-                next.show = automatic("RTOOLS_HOTKEY", &["alt+Space", "ctrl+Space", "alt+KeyR"]);
+                #[cfg(target_os = "macos")]
+                const SHOW_DEFAULTS: &[&str] = &["alt+Space", "ctrl+alt+Space", "alt+KeyR"];
+                #[cfg(not(target_os = "macos"))]
+                const SHOW_DEFAULTS: &[&str] = &["alt+Space", "ctrl+Space", "alt+KeyR"];
+                next.show = automatic("RTOOLS_HOTKEY", SHOW_DEFAULTS);
             }
             if config.keyboard_translation && next.translate.is_none() {
                 next.translate = automatic(
@@ -267,8 +315,18 @@ mod tests {
 
     #[test]
     fn labels_and_protected_keys() {
-        assert_eq!(label(parse("ctrl+alt+KeyT").unwrap()), "Ctrl+Alt+T");
-        assert_eq!(label(parse("alt+Space").unwrap()), "Alt+Space");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(label(parse("ctrl+alt+KeyT").unwrap()), "Ctrl+Option+T");
+            assert_eq!(label(parse("alt+Space").unwrap()), "Option+Space");
+            assert_eq!(label(parse("meta+KeyK").unwrap()), "Cmd+K");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(label(parse("ctrl+alt+KeyT").unwrap()), "Ctrl+Alt+T");
+            assert_eq!(label(parse("alt+Space").unwrap()), "Alt+Space");
+            assert_eq!(label(parse("meta+KeyK").unwrap()), "Win+K");
+        }
         assert_eq!(label(parse("ctrl+shift+1").unwrap()), "Ctrl+Shift+1");
         assert!(parse("F8").is_ok());
         for key in [
@@ -282,8 +340,26 @@ mod tests {
             "ctrl+shift+ShiftLeft",
             "ctrl+KeyC",
             "ctrl+v",
-            "alt+f4",
         ] {
+            assert!(parse(key).is_err(), "{key}");
+        }
+        #[cfg(target_os = "macos")]
+        for key in [
+            "meta+c",
+            "meta+x",
+            "meta+v",
+            "meta+q",
+            "meta+w",
+            "meta+h",
+            "meta+tab",
+            "meta+comma",
+            "meta+enter",
+            "meta+space",
+        ] {
+            assert!(parse(key).is_err(), "{key}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        for key in ["alt+f4", "alt+tab", "ctrl+insert", "ctrl+alt+delete"] {
             assert!(parse(key).is_err(), "{key}");
         }
     }
@@ -343,14 +419,19 @@ mod tests {
             || panic!(),
         );
         assert!(result.is_err());
-        assert_eq!(
-            calls,
-            [
-                ("Ctrl+Alt+U".into(), true),
-                ("Ctrl+Alt+Y".into(), true),
-                ("Ctrl+Alt+U".into(), false)
-            ]
-        );
+        #[cfg(target_os = "macos")]
+        let expected = [
+            ("Ctrl+Option+U".into(), true),
+            ("Ctrl+Option+Y".into(), true),
+            ("Ctrl+Option+U".into(), false),
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let expected = [
+            ("Ctrl+Alt+U".into(), true),
+            ("Ctrl+Alt+Y".into(), true),
+            ("Ctrl+Alt+U".into(), false),
+        ];
+        assert_eq!(calls, expected);
     }
     #[test]
     fn swaps_reuse_registrations_and_duplicate_keys_are_rejected() {
@@ -418,9 +499,10 @@ mod tests {
         });
         assert_eq!(restored.show, old().show);
         assert_eq!(restored.translate, old().translate);
-        assert_eq!(
-            calls,
-            [("Alt+Space".into(), true), ("Ctrl+Space".into(), false)]
-        );
+        #[cfg(target_os = "macos")]
+        let expected = [("Option+Space".into(), true), ("Ctrl+Space".into(), false)];
+        #[cfg(not(target_os = "macos"))]
+        let expected = [("Alt+Space".into(), true), ("Ctrl+Space".into(), false)];
+        assert_eq!(calls, expected);
     }
 }

@@ -1,6 +1,32 @@
 # rtools
 
-用 Rust 编写的 Windows 快速启动器。可选择只显示搜索框的简洁模式，或显示固定应用和最近使用记录的完整模式。
+用 Rust 编写的跨平台（Windows / macOS）快速启动器。可选择只显示搜索框的简洁模式，或显示固定应用和最近使用记录的完整模式。
+
+## macOS 支持
+
+在 macOS 上支持原生 Apple Silicon / Intel 运行与打包（`Rtools.app`）：
+
+- **应用索引与拼音搜索**：自动索引 `/Applications`、`/System/Applications`、`~/Applications`、Finder 及 Spotlight 发现的 `.app` 应用，支持中文显示名（如「日历」「系统设置」）与英文名双重匹配及拼音首字母搜索。
+- **Spotlight 文件搜索**：输入 `find` 回车即可通过系统内置 Spotlight (`mdfind`) 搜索本地文件、文件夹和应用，支持分类筛选与名称/大小/时间排序。
+- **菜单栏与浮窗**：以无 Dock 图标的 Accessory 模式运行，带原生顶部菜单栏图标（左键打开，右键菜单），支持跨桌面空间和全屏应用上方浮窗显示、自动跟随系统浅色/深色主题。
+- **快捷键**：默认唤起快捷键为 `Option+Space`（可在设置中修改，支持 `Cmd` / `Option` / `Ctrl`）；应用内支持 `Cmd+,` 打开设置、`Cmd+1` 至 `Cmd+9` 快速选择、`Cmd+Enter` 在访达中显示。
+- **开机启动与插件**：支持通过 `~/Library/LaunchAgents/com.rtools.launcher.plist` 配置开机后台启动；内置 Python/Shell/原生可执行文件插件支持（示例插件使用 `/usr/bin/python3`）。
+- **划词取词权限**：首次使用键盘划词翻译或鼠标中键长按取词时，请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Rtools。
+
+### macOS 构建与打包
+
+在 macOS 上使用支持 Rust 2024 edition 的工具链执行：
+
+```bash
+# 运行测试
+cargo test
+
+# 编译并打包成 Rtools.app（输出到 target/dist/Rtools.app）
+./installer/build_macos.sh
+
+# 启动应用
+open target/dist/Rtools.app
+```
 
 ## 下载
 

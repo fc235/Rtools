@@ -25,6 +25,9 @@ impl Category {
     fn filter(self) -> &'static str {
         match self {
             Self::All => "",
+            #[cfg(target_os = "macos")]
+            Self::Exe => "file: ext:app",
+            #[cfg(not(target_os = "macos"))]
             Self::Exe => "file: ext:exe",
             Self::Document => {
                 "file: ext:doc;docx;docm;xls;xlsx;xlsm;ppt;pptx;pptm;pdf;txt;md;rtf;csv;wps;et;dps;odt;ods;odp;epub;pages;numbers;key"
@@ -199,27 +202,7 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn local_time(ticks: u64) -> Option<String> {
-    use windows_sys::Win32::{
-        Foundation::{FILETIME, SYSTEMTIME},
-        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
-    };
-    let ft = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc) == 0
-            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) == 0
-        {
-            return None;
-        }
-    }
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
-    ))
+    everything::format_time(ticks)
 }
 
 /// Keep Everything's order within each group and for operator queries.
@@ -296,8 +279,16 @@ mod tests {
         let mut opts = Options::default();
         assert_eq!(opts.query("cat | dog"), "cat | dog");
         opts.category = Category::Exe;
-        assert_eq!(opts.query("cat | dog"), "file: ext:exe <cat | dog>");
-        assert_eq!(opts.query(""), "file: ext:exe");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(opts.query("cat | dog"), "file: ext:app <cat | dog>");
+            assert_eq!(opts.query(""), "file: ext:app");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(opts.query("cat | dog"), "file: ext:exe <cat | dog>");
+            assert_eq!(opts.query(""), "file: ext:exe");
+        }
         assert!(Files::for_query("", opts).pending());
         opts.category = Category::Folder;
         assert_eq!(opts.query("ext:rs"), "folder: <ext:rs>");

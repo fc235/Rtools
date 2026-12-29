@@ -70,11 +70,7 @@ fn plugin_row(
         title,
         p.text,
     );
-    let engine = if meta.entry.to_ascii_lowercase().ends_with(".exe") {
-        "EXE"
-    } else {
-        "PowerShell"
-    };
+    let engine = plugins::engine_label(&meta.entry);
     line(
         ui,
         Rect::from_min_max(heading.min + vec2(offset, 0.), heading.max),
@@ -411,7 +407,14 @@ impl App {
                                 fill = Some(text.clone());
                             }
                         }
-                        hints.push(("Ctrl+Enter", "复制"));
+                        hints.push((
+                            if cfg!(target_os = "macos") {
+                                "Cmd+Enter"
+                            } else {
+                                "Ctrl+Enter"
+                            },
+                            "复制",
+                        ));
                         if button(ui, right(header, 0., 84.), "复制结果", p.chip, p.text).clicked()
                             || ctrl_enter
                         {

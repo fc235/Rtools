@@ -116,7 +116,7 @@ fn live_native_copy() {
             null(),
         );
         assert!(!edit.is_null());
-        window::force_foreground(hwnd);
+        window::force_foreground(hwnd as isize);
         SetFocus(edit);
         SendMessageW(edit, EM_SETSEL, 0, 5);
         tx.send(hwnd as isize).unwrap();

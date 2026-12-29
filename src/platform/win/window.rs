@@ -19,7 +19,8 @@ const DWMWA_BORDER_COLOR: u32 = 34;
 
 /// Rounded corners on Windows 11 (ignored elsewhere) and a border color matching the theme.
 /// `border` is 0x00BBGGRR.
-pub fn style(hwnd: HWND, border: u32) {
+pub fn style(hwnd: isize, border: u32) {
+    let hwnd = hwnd as HWND;
     if hwnd.is_null() {
         return;
     }
@@ -34,6 +35,10 @@ pub fn style(hwnd: HWND, border: u32) {
 
 pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
+}
+
+pub fn is_self(hwnd: isize, foreground: isize) -> bool {
+    hwnd != 0 && foreground == hwnd
 }
 
 pub fn foreground() -> isize {
@@ -54,7 +59,8 @@ pub fn primary_down() -> bool {
 }
 
 /// Brings our window to the foreground even if another app currently owns focus.
-pub fn force_foreground(hwnd: HWND) {
+pub fn force_foreground(hwnd: isize) {
+    let hwnd = hwnd as HWND;
     if hwnd.is_null() || is_foreground(hwnd) {
         return;
     }
@@ -77,6 +83,17 @@ pub fn force_foreground(hwnd: HWND) {
         SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
         SetForegroundWindow(hwnd);
     }
+}
+
+/// No-op on Windows; hiding the viewport restores focus automatically.
+pub fn deactivate(_hwnd: isize) {}
+
+/// Logical top-left position to center the launcher horizontally on the monitor under the cursor.
+pub fn window_position(width: f32, ppp: f32) -> Option<(f32, f32)> {
+    let (l, t, w, h) = cursor_monitor_work_area()?;
+    let x = (l as f32 + (w as f32 - width * ppp) / 2.0) / ppp;
+    let y = (t as f32 + h as f32 * 0.2) / ppp;
+    Some((x, y))
 }
 
 /// Work area (left, top, width, height) in physical pixels of the monitor under the cursor.

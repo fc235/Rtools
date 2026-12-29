@@ -797,7 +797,7 @@ pub(crate) mod tests {
                         if String::from_utf16_lossy(&title[..n as usize])
                             .contains("rtools-selection-fixture")
                         {
-                            crate::platform::window::force_foreground(hwnd);
+                            crate::platform::window::force_foreground(hwnd as isize);
                             activated = true;
                             break;
                         }

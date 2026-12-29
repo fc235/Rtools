@@ -12,9 +12,13 @@ pub fn toolbar(ui: &mut egui::Ui, p: &Palette, options: &mut Options) -> bool {
     divider(ui, p);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
     let mut x = row.left() + 18.;
+    #[cfg(target_os = "macos")]
+    const EXE_LABEL: &str = "应用";
+    #[cfg(not(target_os = "macos"))]
+    const EXE_LABEL: &str = "EXE";
     for (category, label, width) in [
         (Category::All, "全部", 42.),
-        (Category::Exe, "EXE", 44.),
+        (Category::Exe, EXE_LABEL, 44.),
         (Category::Document, "文档", 42.),
         (Category::Image, "图片", 42.),
         (Category::Video, "视频", 42.),
