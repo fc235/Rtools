@@ -1,16 +1,16 @@
 //! Window tweaks via Win32: rounded corners, focus, positioning, theme detection.
 
-use windows_sys::Win32::Foundation::{HWND, POINT};
+mod placement;
+pub use placement::Placement;
+
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VK_LBUTTON, VK_MENU, VK_RBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, SM_SWAPBUTTON, SetForegroundWindow,
+    GetForegroundWindow, GetSystemMetrics, SM_SWAPBUTTON, SetForegroundWindow,
 };
 
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -76,22 +76,6 @@ pub fn force_foreground(hwnd: HWND) {
         let inputs = [key(0), key(KEYEVENTF_KEYUP)];
         SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32);
         SetForegroundWindow(hwnd);
-    }
-}
-
-/// Work area (left, top, width, height) in physical pixels of the monitor under the cursor.
-pub fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
-    unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(mon, &mut info) == 0 {
-            return None;
-        }
-        let r = info.rcWork;
-        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 }
 

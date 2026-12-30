@@ -1,14 +1,25 @@
-//! Keep external text separate from the action filter and the home command parser.
+//! Keep external content separate from the action filter and home command parser.
+mod attachments;
 use super::{App, View, egui, input_id, selection, settings, text_galley, theme};
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
+use selection::{Clipboard, Explorer, Selection};
 use std::sync::mpsc;
+
+pub(super) struct Preview {
+    pub content: Selection,
+    pub from_clipboard: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
     pub text: String,
+    pub attachment: Option<selection::Attachment>,
+    texture: Option<egui::TextureHandle>,
+    next_frame: usize,
+    next_frame_at: f64,
     pub editing: bool,
     pub from_clipboard: bool,
-    pub clipboard: Option<mpsc::Receiver<Option<String>>>,
+    pub clipboard: Option<mpsc::Receiver<Option<Preview>>>,
     return_filter: Option<String>,
 }
 
@@ -34,20 +45,59 @@ impl Panel {
 }
 
 impl App {
-    pub(super) fn preview_clipboard(&mut self, ctx: &egui::Context) {
+    // The normal show hotkey must never send a copy chord or displace an
+    // in-progress search. A home preview leaves keyboard focus in app search.
+    pub(super) fn preview_home(&mut self, ctx: &egui::Context, explorer: Option<Explorer>) {
+        if self.hwnd == 0 || self.view != View::Apps || !self.query.is_empty() {
+            return;
+        }
+        self.panel.reset(ctx);
+        self.request_preview(ctx, Clipboard::Attachments, explorer);
+    }
+
+    pub(super) fn request_preview(
+        &mut self,
+        ctx: &egui::Context,
+        mode: Clipboard,
+        explorer: Option<Explorer>,
+    ) {
         if self.panel.clipboard.is_some() {
             return;
         }
-        // Delayed clipboard rendering can block. Dropping the receiver on edit,
-        // blur or navigation prevents a late read replacing newer input.
+        if mode != Clipboard::Attachments {
+            self.notice = None;
+        }
+        let owner = self.hwnd;
+        self.start_preview(ctx, move || {
+            if let Some(files) = explorer.and_then(Explorer::selected) {
+                Some(Preview {
+                    content: Selection::Attachment(files),
+                    from_clipboard: false,
+                })
+            } else {
+                mode.read(owner).map(|content| Preview {
+                    content,
+                    from_clipboard: true,
+                })
+            }
+        });
+    }
+
+    fn start_preview(
+        &mut self,
+        ctx: &egui::Context,
+        read: impl FnOnce() -> Option<Preview> + Send + 'static,
+    ) {
+        // Dropping the receiver on edit, blur or navigation prevents a late
+        // read or decode from replacing newer input.
         let (tx, rx) = mpsc::channel();
         self.panel.clipboard = Some(rx);
-        self.items.clear();
-        self.notice = None;
-        let owner = self.hwnd;
+        if self.view == View::Selection {
+            self.items.clear();
+        }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            if tx.send(selection::clipboard_text(owner)).is_ok() {
+            if tx.send(read()).is_ok() {
                 ctx.request_repaint();
             }
         });
@@ -57,24 +107,40 @@ impl App {
         let Some(rx) = &self.panel.clipboard else {
             return;
         };
-        let text = match rx.try_recv() {
-            Ok(text) => text,
+        let result = match rx.try_recv() {
+            Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
-        if let Some(text) = text {
+        self.panel.clipboard = None;
+        if let Some(preview) = result {
+            let was_attachment = self.panel.attachment.is_some();
             self.panel.reset(ctx);
-            self.panel.text = text;
-            self.panel.from_clipboard = true;
+            match preview.content {
+                Selection::Attachment(attachment) => self.panel.attachment = Some(attachment),
+                Selection::Live(text) | Selection::Item(text) | Selection::Preview(text) => {
+                    self.panel.text = text
+                }
+            }
+            self.panel.from_clipboard = preview.from_clipboard;
+            if was_attachment || self.panel.attachment.is_some() {
+                self.selected = 0;
+            }
             self.focus_input = true;
-            self.notify("已载入剪贴板，请核对后执行");
-        } else {
-            if self.panel.text.is_empty() {
+            if self.view == View::Selection {
+                self.notify("已载入剪贴板，请核对后执行");
+            }
+        } else if self.view == View::Selection {
+            if self.panel.text.is_empty() && self.panel.attachment.is_none() {
                 self.panel.editing = true;
             }
-            self.notify("未读到可用的剪贴板文字，上限 16,384 字符");
+            if self.notice.is_none() {
+                self.notify("未读到可用的剪贴板内容，文字上限 16,384 字符");
+            }
         }
-        self.refresh_actions();
+        if self.view == View::Selection {
+            self.refresh_actions();
+        }
         ctx.request_repaint();
     }
 
@@ -88,6 +154,10 @@ impl App {
     }
 
     pub(super) fn selection_source(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.panel.attachment.is_some() {
+            self.attachment_source(ui, ctx);
+            return;
+        }
         let p = self.palette;
         let header = settings::row(ui, 50.);
         let editing = self.panel.editing;
@@ -109,10 +179,10 @@ impl App {
             "用剪贴板"
         };
         if settings::button(ui, paste, caption, p.card, p.accent)
-            .on_hover_text("用剪贴板文字替换备选区，核对后再执行")
+            .on_hover_text("用剪贴板中的文字、图片或文件替换备选区")
             .clicked()
         {
-            self.preview_clipboard(ctx);
+            self.request_preview(ctx, Clipboard::All, None);
         }
         if editing
             && let Some(range) = egui::TextEdit::load_state(ctx, editor_id())

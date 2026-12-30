@@ -110,7 +110,7 @@ fn crop_small(img: Rgba) -> Rgba {
 }
 
 /// Reads a bitmap as top-down 32-bit BGRA.
-unsafe fn read_bitmap(bmp: HBITMAP, w: i32, h: i32) -> Option<Vec<u8>> {
+pub(super) unsafe fn read_bitmap(bmp: HBITMAP, w: i32, h: i32) -> Option<Vec<u8>> {
     unsafe {
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
@@ -134,7 +134,7 @@ unsafe fn read_bitmap(bmp: HBITMAP, w: i32, h: i32) -> Option<Vec<u8>> {
             DIB_RGB_COLORS,
         );
         DeleteDC(dc);
-        (lines != 0).then_some(buf)
+        (lines == h).then_some(buf)
     }
 }
 

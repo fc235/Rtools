@@ -26,6 +26,7 @@ use platform::everything;
 use platform::{icon, middle, selection, shell, tray, window};
 use results::{Action, Item, Kind, Mode};
 use search::Index;
+use selection::SelectionTarget;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -41,14 +42,8 @@ const INPUT_H: f32 = 64.0;
 const ROW_H: f32 = 54.0;
 const MAX_VISIBLE: usize = 8;
 const FOOTER_H: f32 = 34.0;
-const RESUME_FOR: Duration = Duration::from_secs(30);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const RETURN_GLYPH: char = '\u{E751}';
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SelectionTarget {
-    Panel,
-    Translate,
-}
 
 /// Messages from global inputs and background workers.
 enum Signal {
@@ -56,12 +51,8 @@ enum Signal {
     Middle(isize),
     Activate,
     Tray(tray::Command),
-    /// Selected text grabbed from another app (None if nothing was selected).
-    Selection(
-        selection::Capture,
-        SelectionTarget,
-        Option<selection::Selection>,
-    ),
+    /// Content captured from the foreground app.
+    Selection(selection::Capture, Option<selection::Selection>),
     Opened(Result<Option<AppRecord>, String>),
 }
 
@@ -142,6 +133,8 @@ struct App {
     hwnd: isize,
     query: String,
     panel: selection_ui::Panel,
+    // A pasted file must remain available after the panel has been hidden.
+    copied_gif: Option<tempfile::TempPath>,
     deferred_input: Vec<egui::Event>,
     composing: bool,
     selected: usize,
@@ -162,13 +155,14 @@ struct App {
     tr_rx: Option<mpsc::Receiver<Result<Translation, String>>>,
     visible: bool,
     resume_until: Option<Instant>,
+    idle_since: Option<f64>,
     drop_grace: Option<Instant>,
     had_focus: bool,
     shown_at: Instant,
     hotkey_retry_at: Instant,
     forced_focus: bool,
     focus_input: bool,
-    placed: bool,
+    placement: window::Placement,
     signals: mpsc::Receiver<Signal>,
     sender: mpsc::Sender<Signal>,
     tray: Option<tray::Tray>,
@@ -290,6 +284,7 @@ impl App {
             hwnd: 0,
             query: String::new(),
             panel: Default::default(),
+            copied_gif: None,
             deferred_input: Vec::new(),
             composing: false,
             selected: 0,
@@ -310,13 +305,14 @@ impl App {
             tr_rx: None,
             visible: true,
             resume_until: None,
+            idle_since: None,
             drop_grace: None,
             had_focus: false,
             shown_at: Instant::now(),
             hotkey_retry_at: Instant::now(),
             forced_focus: false,
             focus_input: true,
-            placed: false,
+            placement: Default::default(),
             signals,
             sender,
             tray: None,
@@ -389,6 +385,9 @@ impl App {
                 Vec::new()
             }
             View::Selection if self.panel.clipboard.is_some() => Vec::new(),
+            View::Selection if let Some(attachment) = &self.panel.attachment => {
+                results::attachment_items(&attachment.content, &self.query)
+            }
             View::Selection => results::selection_items(
                 &self.panel.text,
                 &self.query,
@@ -422,6 +421,9 @@ impl App {
     }
 
     fn on_query_changed(&mut self) {
+        if self.view == View::Apps {
+            self.panel = Default::default();
+        }
         self.selected = 0;
         self.refresh_actions();
     }
@@ -459,26 +461,15 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Centers the window horizontally on the monitor under the cursor, a bit above the middle.
-    fn place(&self, ctx: &egui::Context) {
-        if let Some((l, t, w, h)) = window::cursor_monitor_work_area() {
-            let ppp = ctx
-                .input(|i| i.viewport().native_pixels_per_point)
-                .unwrap_or(1.0);
-            let x = (l as f32 + (w as f32 - WIDTH * ppp) / 2.0) / ppp;
-            let y = (t as f32 + h as f32 * 0.2) / ppp;
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(x, y)));
-        }
-    }
-
     fn show(&mut self, ctx: &egui::Context) {
         if !self.visible {
-            self.place(ctx);
+            self.placement.sync(self.hwnd(), ctx, None);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.visible = true;
         self.resume_until = None;
+        self.idle_since = None;
         self.drop_grace = None;
         self.had_focus = false;
         self.forced_focus = false;
@@ -497,8 +488,55 @@ impl App {
         self.tr_state = TrState::Loading;
         self.tr_source.clear();
         self.notice = None;
+        egui::Popup::close_all(ctx);
         egui::TextEdit::store_state(ctx, input_id(), Default::default());
         self.set_query(ctx, View::Apps, String::new());
+    }
+
+    fn check_idle(&mut self, ctx: &egui::Context) {
+        use egui::Event;
+        // Only a visible UI pass has a fresh input clock. Background redraws
+        // (indexing, icons, caret blinking) are not user activity.
+        let (now, active) = ctx.input(|i| {
+            let active = i.pointer.any_down()
+                || !i.raw.hovered_files.is_empty()
+                || !i.raw.dropped_files.is_empty()
+                || i.raw.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key { .. }
+                            | Event::Text(_)
+                            | Event::Ime(_)
+                            | Event::Paste(_)
+                            | Event::PasteImage(_)
+                            | Event::Cut
+                            | Event::Copy
+                            | Event::PointerButton { .. }
+                            | Event::PointerMoved(_)
+                            | Event::MouseWheel { .. }
+                            | Event::Touch { .. }
+                    )
+                });
+            (i.time, active)
+        });
+        if active
+            || self.composing
+            || self.drop_grace.is_some()
+            || (self.panel.editing && !self.panel.text.is_empty())
+            || (self.view == View::Settings
+                && (self.settings.recording.is_some() || self.settings.modified(&self.store)))
+        {
+            self.idle_since = Some(now);
+        }
+        let elapsed = now - *self.idle_since.get_or_insert(now);
+        let remaining = SESSION_TIMEOUT.as_secs_f64() - elapsed;
+        if remaining > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+        } else {
+            self.reset_session(ctx);
+            self.placement.recenter();
+            self.idle_since = Some(now);
+        }
     }
 
     fn conceal(&mut self, ctx: &egui::Context) {
@@ -529,8 +567,8 @@ impl App {
         {
             self.plugin_task = None;
         }
-        self.resume_until = Some(Instant::now() + RESUME_FOR);
-        ctx.request_repaint_after(RESUME_FOR);
+        self.resume_until = Some(Instant::now() + SESSION_TIMEOUT);
+        ctx.request_repaint_after(SESSION_TIMEOUT);
         self.conceal(ctx);
     }
 
@@ -622,11 +660,14 @@ impl App {
                 self.settings.page = settings::Page::PluginsOnly;
             }
             Action::CompletePlugin(command) => self.set_query(ctx, View::Apps, command),
+            Action::CopyImage | Action::CopyPaths | Action::CopyNames => {
+                self.copy_attachment(ctx, item.action);
+            }
             Action::PreviewClipboard(command) => {
                 self.panel.reset(ctx);
                 self.panel.editing = true;
                 self.set_query(ctx, View::Selection, command);
-                self.preview_clipboard(ctx);
+                self.request_preview(ctx, selection::Clipboard::Text, None);
             }
             Action::RunPlugin { id, keyword, input } => {
                 self.panel.editing = false;
@@ -674,7 +715,7 @@ impl App {
         if foreground == 0 || foreground == self.hwnd {
             return;
         }
-        let Some(capture) = selection::Capture::begin(foreground) else {
+        let Some(capture) = selection::Capture::begin(foreground, target) else {
             return;
         };
         let tx = self.sender.clone();
@@ -682,8 +723,8 @@ impl App {
         let hwnd = self.hwnd;
         let recent = self.recent.clone();
         std::thread::spawn(move || {
-            let text = capture.read(hwnd, recent.as_ref());
-            let _ = tx.send(Signal::Selection(capture, target, text));
+            let content = capture.read(hwnd, recent.as_ref());
+            let _ = tx.send(Signal::Selection(capture, content));
             ctx.request_repaint();
         });
     }
@@ -695,6 +736,12 @@ impl App {
         result: Option<selection::Selection>,
     ) {
         match result {
+            Some(selection::Selection::Attachment(attachment)) => {
+                self.reset_session(ctx);
+                self.panel.attachment = Some(attachment);
+                self.set_query(ctx, View::Selection, String::new());
+                self.show(ctx);
+            }
             Some(selection::Selection::Item(text)) => {
                 self.show_selection(ctx, SelectionTarget::Panel, Some(text));
                 self.panel.editing = true;
@@ -705,7 +752,12 @@ impl App {
                 self.notify("已恢复文字，请核对后再执行");
             }
             Some(selection::Selection::Live(text)) => self.show_selection(ctx, target, Some(text)),
-            None => self.show_selection(ctx, target, None),
+            None => {
+                self.show_selection(ctx, target, None);
+                if target == SelectionTarget::Panel {
+                    self.request_preview(ctx, selection::Clipboard::Attachments, None);
+                }
+            }
         }
     }
 
@@ -760,6 +812,7 @@ impl App {
                         if self.visible && foreground == self.hwnd {
                             self.hide(ctx);
                         } else {
+                            self.preview_home(ctx, selection::Explorer::current(foreground));
                             self.show(ctx);
                         }
                     } else if foreground == self.hwnd {
@@ -773,7 +826,10 @@ impl App {
                         self.capture_selection(ctx, foreground, SelectionTarget::Panel);
                     }
                 }
-                Signal::Activate | Signal::Tray(tray::Command::Show) => self.show(ctx),
+                Signal::Activate | Signal::Tray(tray::Command::Show) => {
+                    self.preview_home(ctx, selection::Explorer::current(window::foreground()));
+                    self.show(ctx);
+                }
                 Signal::Tray(command @ (tray::Command::Settings | tray::Command::CheckUpdate)) => {
                     self.show(ctx);
                     if self.view == View::Settings {
@@ -793,11 +849,13 @@ impl App {
                     self.tray = None;
                     self.sync_tray(ctx);
                 }
-                Signal::Selection(capture, target, text) => {
+                Signal::Selection(capture, content) => {
+                    let target = capture.target;
                     if (target == SelectionTarget::Translate || self.store.shortcuts.middle_panel)
                         && capture.is_current()
                     {
-                        self.show_capture(ctx, target, text);
+                        drop(capture); // Release the clipboard guard before a read-only fallback.
+                        self.show_capture(ctx, target, content);
                     }
                 }
                 Signal::Opened(Ok(Some(record))) => {
@@ -937,7 +995,11 @@ impl eframe::App for App {
         }) && input.events[i + 1..].iter().any(|e| {
             matches!(
                 e,
-                Event::Text(_) | Event::Paste(_) | Event::Ime(_) | Event::Key { pressed: true, .. }
+                Event::Text(_)
+                    | Event::Paste(_)
+                    | Event::PasteImage(_)
+                    | Event::Ime(_)
+                    | Event::Key { pressed: true, .. }
             )
         }) {
             self.deferred_input = input.events.split_off(i + 1);
@@ -961,6 +1023,7 @@ impl eframe::App for App {
                     e,
                     Event::Text(_)
                         | Event::Paste(_)
+                        | Event::PasteImage(_)
                         | Event::Cut
                         | Event::Key { pressed: true, .. }
                 )
@@ -974,10 +1037,6 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.placed {
-            self.placed = true;
-            self.place(ctx);
-        }
         self.handle_signals(ctx);
         self.poll_workers(ctx);
 
@@ -1015,6 +1074,7 @@ impl eframe::App for App {
             return;
         }
         let ctx = ui.ctx().clone();
+        self.check_idle(&ctx);
         if self.view != View::Settings
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma))
         {
@@ -1043,13 +1103,19 @@ impl eframe::App for App {
         // replacement results arrive. Once the reply is ready, fit normally.
         let hold_file_height =
             self.view == View::Files && self.files.pending() && self.last_height > h;
-        if self.visible
-            && content.response.rect.height() > 0.0
-            && (h - self.last_height).abs() > 0.5
-            && !hold_file_height
-        {
-            self.last_height = h;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIDTH, h)));
+        if self.visible {
+            let resized = content.response.rect.height() > 0.0
+                && (h - self.last_height).abs() > 0.5
+                && !hold_file_height;
+            if resized {
+                self.last_height = h;
+            }
+            // Work area changes (e.g. taskbar, docking) need not generate UI input.
+            ctx.request_repaint_after(Duration::from_secs(1));
+            let size = vec2(WIDTH, self.last_height.max(INPUT_H));
+            if !self.placement.sync(self.hwnd(), &ctx, Some(size)) && resized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
         }
     }
 }
@@ -1086,6 +1152,17 @@ impl App {
             egui::Key::Num9,
         ];
         let p = self.palette;
+        if self.plugin_task.is_none()
+            && (self.view == View::Selection || (self.view == View::Apps && self.query.is_empty()))
+            && let Some(image) = ctx.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PasteImage(image) => Some(image.clone()),
+                    _ => None,
+                })
+            })
+        {
+            self.paste_image(ctx, image);
+        }
         let none = egui::Modifiers::NONE;
         let editing = self.view == View::Selection && self.panel.editing;
         let composing = self.view == View::Selection
@@ -1177,6 +1254,7 @@ impl App {
         let painter = ui.painter().clone();
         let (symbol, hint) = match self.view {
             View::Files => (glyph::FOLDER, "输入文件名、路径，或选择分类浏览"),
+            View::Selection if self.panel.attachment.is_some() => (glyph::SEARCH, "筛选操作"),
             View::Selection => (glyph::SEARCH, "筛选操作或插件"),
             View::Result(kind) => (kind.glyph(), ""),
             View::Apps if self.plugin_query() => (glyph::PLUGIN, ""),
@@ -1286,6 +1364,8 @@ impl App {
                 input.request_focus();
                 ctx.request_repaint();
             }
+        } else if self.view == View::Apps && self.panel.attachment.is_some() {
+            self.attachment_source(ui, ctx);
         }
         if self.view == View::Files && file_ui::toolbar(ui, &p, &mut self.file_options) {
             self.on_query_changed();
@@ -1302,7 +1382,9 @@ impl App {
         if (self.view != View::Selection
             && self.query.trim().is_empty()
             && matches!(self.files, Files::Idle))
-            || (self.view == View::Selection && self.panel.text.trim().is_empty())
+            || (self.view == View::Selection
+                && self.panel.attachment.is_none()
+                && self.panel.text.trim().is_empty())
             || matches!(self.view, View::Result(_))
         {
             if self.notice.is_some() || self.view == View::Selection {
@@ -1415,7 +1497,7 @@ impl App {
         let msg = if self.view == View::Selection {
             if self.panel.clipboard.is_some() {
                 "正在读取剪贴板…"
-            } else if self.plugins.loading() {
+            } else if self.panel.attachment.is_none() && self.plugins.loading() {
                 "正在加载插件…"
             } else {
                 "没有匹配的操作，按 Esc 清除筛选"
@@ -1504,6 +1586,7 @@ impl App {
                 Action::Plugins => "管理插件",
                 Action::CompletePlugin(_) => "补全命令",
                 Action::PreviewClipboard(_) => "预览剪贴板",
+                Action::CopyImage | Action::CopyPaths | Action::CopyNames => "复制",
                 Action::RunPlugin { .. } => "运行插件",
                 Action::Reindex | Action::Quit => "执行",
                 _ => "打开",
@@ -2057,6 +2140,11 @@ fn main() -> eframe::Result {
     let Ok(instance) = platform::instance::claim(background) else {
         return Ok(());
     };
+    let explorer = if background {
+        None
+    } else {
+        selection::Explorer::current(window::foreground())
+    };
     let _com = shell::init_com();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2082,6 +2170,8 @@ fn main() -> eframe::Result {
             let mut app = App::new(cc);
             if background {
                 app.conceal(&cc.egui_ctx);
+            } else {
+                app.preview_home(&cc.egui_ctx, explorer);
             }
             if let Some(event) = instance {
                 let tx = app.sender.clone();

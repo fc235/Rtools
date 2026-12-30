@@ -1,8 +1,13 @@
 //! Read a live selection first. Recovered text always requires confirmation.
 
+mod attachment;
 mod clipboard;
+mod explorer;
+mod picture;
 mod recent;
-pub use clipboard::clipboard_text;
+pub use attachment::{Attachment, Content, GifSource};
+pub use clipboard::Clipboard;
+pub use explorer::Explorer;
 pub use recent::Recent;
 pub(super) use recent::Tracker;
 
@@ -17,8 +22,9 @@ use windows::Win32::{
         IUIAutomationValuePattern, SupportedTextSelection_None, TreeScope_Children,
         TreeScope_Descendants, UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId,
         UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-        UIA_PaneControlTypeId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-        UIA_StatusBarControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+        UIA_ImageControlTypeId, UIA_PaneControlTypeId, UIA_SelectionItemPatternId,
+        UIA_SelectionPatternId, UIA_StatusBarControlTypeId, UIA_TextControlTypeId,
+        UIA_TextPatternId, UIA_ValuePatternId,
     },
 };
 use windows_sys::Win32::UI::{
@@ -73,10 +79,21 @@ pub enum Selection {
     Live(String),
     Preview(String),
     Item(String),
+    Attachment(Attachment),
+}
+
+// Rich editors may represent an embedded image with an object placeholder.
+// An object-only range is selected, but the placeholder is not its text.
+fn objects_only(text: &str) -> bool {
+    text.contains('\u{fffc}')
+        && text
+            .chars()
+            .all(|ch| ch == '\u{fffc}' || ch.is_whitespace())
 }
 
 fn captured_text(text: String) -> Option<String> {
-    (!text.trim().is_empty() && text.chars().count() <= MAX_CHARS).then_some(text)
+    (!text.trim().is_empty() && text.chars().count() <= MAX_CHARS && !objects_only(&text))
+        .then_some(text)
 }
 
 // A collapsed text range blocks copying the current line. A native editor
@@ -87,7 +104,17 @@ fn can_copy(has_text_provider: bool, editor_selection: Option<bool>, terminal: b
 
 /// Reserve one operation at hotkey time. Even the queued result owns the guard:
 /// a repeated press must not open the launcher in the middle of a copy/restore.
-pub struct Capture(Focus);
+pub struct Capture {
+    focus: Focus,
+    pub target: SelectionTarget,
+    point: Option<recent::Point>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SelectionTarget {
+    Panel,
+    Translate,
+}
 
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -96,43 +123,79 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub fn begin(expected_window: isize) -> Option<Self> {
+    pub fn begin(expected_window: isize, target: SelectionTarget) -> Option<Self> {
         let focus = Focus::current()?;
         if focus.window != expected_window {
             return None;
         }
-        (!BUSY.swap(true, Ordering::AcqRel)).then(|| Self(focus))
+        (!BUSY.swap(true, Ordering::AcqRel)).then(|| Self {
+            focus,
+            target,
+            point: recent::cursor(),
+        })
     }
 
     pub fn is_current(&self) -> bool {
-        Focus::current().as_ref() == Some(&self.0)
+        Focus::current().as_ref() == Some(&self.focus)
     }
 
     pub fn read(&self, owner: isize, recent: Option<&Recent>) -> Option<Selection> {
         if !self.is_current() {
             return None;
         }
-        let point = recent::cursor();
-        let recovery = recent.map(|r| r.take(self.0));
+        let recovery = recent.map(|r| r.take(self.focus));
+        if let Some(files) = Explorer::focused(self.focus).and_then(Explorer::selected) {
+            return self.is_current().then_some(Selection::Attachment(files));
+        }
         let _com = super::shell::init_automation()?;
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
         let (element, selected) = self.focused_selection(&automation)?;
-        let (outside_editor, fallback) = if let Some(reply) = recovery {
+        let recovery = if let Some(reply) = recovery {
             match reply.recv_timeout(Duration::from_secs(1)) {
-                Ok(Some(recent::Recovery::OutsideEditor(result))) => (true, result),
-                Ok(Some(recent::Recovery::Fallback(text))) => (false, Some(text)),
-                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (false, None),
+                Ok(result) => result,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return None,
             }
         } else {
-            (false, None)
+            None
         };
-        let has_text_provider = selected.is_some();
+        let object = selected.as_deref().is_some_and(objects_only);
+        let (outside_editor, fallback, point) = match recovery {
+            Some(recent::Recovery::Picture(point)) => {
+                // A real object selection can provide the original via copy.
+                // A separate compose box must never receive that request.
+                if !object || unsafe { element.CurrentControlType() }.ok()? == UIA_EditControlTypeId
+                {
+                    let image = picture::image_at(&automation, self.focus, point)?;
+                    return self.visible_picture(&automation, &element, point, &image);
+                }
+                (false, None, Some(point))
+            }
+            Some(recent::Recovery::OutsideEditor(result)) => (true, result, self.point),
+            Some(recent::Recovery::Fallback(text)) => (false, Some(text), self.point),
+            None => (false, None, self.point),
+        };
+        // A compose box can keep a selected draft even after the user has
+        // clicked a picture elsewhere. Never send Ctrl+C to that editor.
+        if self.target == SelectionTarget::Panel
+            && fallback.is_none()
+            && !outside_editor
+            && let Some(point) = point
+            && unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
+            && outside(&element, [point])
+            && let Some(image) = picture::image_at(&automation, self.focus, point)
+        {
+            // Once a picture has been identified, an interrupted capture
+            // must not fall through to the unrelated draft in the composer.
+            return self.visible_picture(&automation, &element, point, &image);
+        }
+        let has_text_provider = selected.is_some() && !object;
         if !outside_editor
             && let Some(text) = selected
-                .filter(|s| !s.is_empty())
-                .or_else(|| edit_text(&element, self.0))
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| edit_text(&element, self.focus))
+                .filter(|s| !objects_only(s))
         {
             return self
                 .still_focused(&automation, &element)
@@ -155,12 +218,18 @@ impl Capture {
             fallback
         } else {
             self.copy_selection(owner, &automation, &element, has_text_provider)
-                .and_then(captured_text)
-                .map(Selection::Live)
+                .filter(|value| !object || matches!(value, Selection::Attachment(_)))
                 .or(fallback)
         };
+        let selected = self.with_picture(
+            &automation,
+            &element,
+            !outside_editor && object,
+            point,
+            selected,
+        );
         let selected = selected.or_else(|| {
-            let pointed = point.and_then(|p| recent::selection_at(&automation, self.0, p));
+            let pointed = point.and_then(|p| recent::selection_at(&automation, self.focus, p));
             // Hovering one selected file must not discard the rest of a
             // multi-selection. Actual text still takes priority over names.
             if matches!(pointed, Some(Selection::Preview(_))) {
@@ -172,26 +241,79 @@ impl Capture {
             .then_some(selected)
     }
 
+    fn with_picture(
+        &self,
+        automation: &IUIAutomation,
+        element: &IUIAutomationElement,
+        object: bool,
+        point: Option<recent::Point>,
+        selected: Option<Selection>,
+    ) -> Option<Selection> {
+        let bitmap = matches!(
+            selected,
+            Some(Selection::Attachment(Attachment {
+                content: Content::Image(_),
+                ..
+            }))
+        );
+        if self.target != SelectionTarget::Panel || (selected.is_some() && !bitmap) {
+            return selected;
+        }
+        // A renderer may supply only a still PNG for a selected animation.
+        // Only supersede it if the *selected* picture is visibly playing.
+        let selected_image = object
+            .then(|| picture::selected(automation, self.focus, element))
+            .flatten();
+        if let Some(point) = selected_image.or(point)
+            && let Some(target) = picture::image_at(automation, self.focus, point)
+            && (!bitmap
+                || selected_image.is_some()
+                || unsafe { automation.CompareElements(&target, element) }
+                    .is_ok_and(|same| same.as_bool()))
+            && let Some(image) = picture::capture(&target, self.focus, point)
+            && (!bitmap || matches!(image.content, Content::Gif(_)))
+        {
+            return Some(Selection::Attachment(image));
+        }
+        selected
+    }
+
+    fn visible_picture(
+        &self,
+        automation: &IUIAutomation,
+        focused: &IUIAutomationElement,
+        point: recent::Point,
+        image: &IUIAutomationElement,
+    ) -> Option<Selection> {
+        if self.target != SelectionTarget::Panel || !self.is_current() {
+            return None;
+        }
+        let attachment = picture::capture(image, self.focus, point)?;
+        self.still_focused(automation, focused)
+            .then_some(Selection::Attachment(attachment))
+    }
+
     fn copy_selection(
         &self,
         owner: isize,
         automation: &IUIAutomation,
         element: &IUIAutomationElement,
         has_text_provider: bool,
-    ) -> Option<String> {
-        if self.0.control == 0 || !self.is_current() {
+    ) -> Option<Selection> {
+        if self.focus.control == 0 || !self.is_current() {
             return None;
         }
-        let class = window_class(self.0.control)?;
-        let host = window_class(self.0.window)?;
+        let class = window_class(self.focus.control)?;
+        let host = window_class(self.focus.window)?;
         let element_class = unsafe { element.CurrentClassName() }.ok()?.to_string();
         let terminal = [host.as_str(), &class, &element_class]
             .into_iter()
             .any(terminal_class);
         let may_copy = || {
-            let editor_selection = native_selection(self.0.control, &class).or_else(|| {
-                (element_class == "ScintillaEditView")
-                    .then(|| qt_selection_count(automation, self.0.window).is_some_and(|n| n > 0))
+            let editor_selection = native_selection(self.focus.control, &class).or_else(|| {
+                (element_class == "ScintillaEditView").then(|| {
+                    qt_selection_count(automation, self.focus.window).is_some_and(|n| n > 0)
+                })
             });
             can_copy(has_text_provider, editor_selection, terminal)
         };
@@ -211,7 +333,7 @@ impl Capture {
             // when its application consumes Ctrl+C before dispatching it.
             let delivered = unsafe {
                 SendMessageTimeoutW(
-                    self.0.control as _,
+                    self.focus.control as _,
                     WM_COPY,
                     0,
                     0,
@@ -223,7 +345,7 @@ impl Capture {
             // A timed-out receiver may still finish copying. Don't send a
             // second request or abandon a pending clipboard restoration.
             if delivered == 0 || !previous.unchanged() {
-                return previous.read_and_restore(self.0.pid);
+                return previous.read_and_restore(self.focus.pid);
             }
             if !self.still_focused(automation, element)
                 || modifiers_down()
@@ -237,7 +359,7 @@ impl Capture {
             return None;
         }
         // Finish restoring the clipboard even if the user switches away.
-        previous.read_and_restore(self.0.pid)
+        previous.read_and_restore(self.focus.pid)
     }
 
     fn focused_selection(
@@ -257,7 +379,7 @@ impl Capture {
             }
             let chromium = is_chromium(&element);
             let selected = accessible_selection(&element);
-            if unsafe { element.CurrentProcessId() }.ok()? != self.0.pid as i32 {
+            if unsafe { element.CurrentProcessId() }.ok()? != self.focus.pid as i32 {
                 if !chromium {
                     return Some((element, selected));
                 }
@@ -273,7 +395,7 @@ impl Capture {
                 continue;
             }
             let mut selected =
-                document_selection(automation, &element, self.0.pid, kind, selected)?;
+                document_selection(automation, &element, self.focus.pid, kind, selected)?;
             // Electron can expose the document before its selection is ready.
             // Retry once on the same non-edit surface, regardless of the host app.
             if chromium
@@ -293,7 +415,7 @@ impl Capture {
                 selected = document_selection(
                     automation,
                     &element,
-                    self.0.pid,
+                    self.focus.pid,
                     kind,
                     accessible_selection(&element),
                 )?
@@ -369,12 +491,12 @@ impl Capture {
             }
             let original_class = original.CurrentClassName().ok()?;
             if (original_class != "QMenuBar" && original_class != "ScintillaEditView")
-                || qt_selection_count(automation, self.0.window)? == 0
+                || qt_selection_count(automation, self.focus.window)? == 0
             {
                 return None;
             }
             let root = automation
-                .ElementFromHandle(HWND(self.0.window as _))
+                .ElementFromHandle(HWND(self.focus.window as _))
                 .ok()?;
             let condition = automation
                 .CreatePropertyCondition(UIA_ClassNamePropertyId, &"ScintillaEditView".into())
@@ -409,6 +531,19 @@ fn needs_document(kind: UIA_CONTROLTYPE_ID, selected: Option<&str>) -> bool {
 fn safe_control(element: &IUIAutomationElement) -> bool {
     // If password status cannot be established, fail closed on both paths.
     unsafe { element.CurrentIsPassword().is_ok_and(|v| !v.as_bool()) }
+}
+
+fn outside(
+    element: &IUIAutomationElement,
+    points: impl IntoIterator<Item = recent::Point>,
+) -> bool {
+    unsafe { element.CurrentBoundingRectangle() }.is_ok_and(|r| {
+        r.right > r.left
+            && r.bottom > r.top
+            && points
+                .into_iter()
+                .all(|(x, y)| !(r.left..r.right).contains(&x) || !(r.top..r.bottom).contains(&y))
+    })
 }
 
 // Ctrl+C can interrupt a command. Check the host and focused control classes
@@ -698,6 +833,12 @@ fn send_copy() -> bool {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) fn capture_test_copy(owner: isize, copy: impl FnOnce()) -> Option<Selection> {
+        let snapshot = clipboard::Snapshot::take(owner as _).unwrap();
+        copy();
+        snapshot.read_and_restore(std::process::id())
+    }
+
     // A noninteractive station has no foreground window. Address the test EDIT
     // by handle, then use the same selection providers as a middle-button hold.
     pub(crate) fn read_test_editor(hwnd: isize) -> Selection {
@@ -722,14 +863,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "opens a local test page in an isolated Chrome profile"]
     fn live_chromium_message_selection() {
-        use std::process::Command;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            FindWindowExW, GetWindowTextW, PostMessageW, WM_CLOSE,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let html = dir.path().join("message.html");
-        std::fs::write(
-            &html,
+        let (selected, recovery) = with_chromium(
             r#"<!doctype html><meta charset=utf-8>
             <main tabindex=0><p>Before</p><span style="font:32px monospace">rtools 测试</span><p>After</p></main>
             <textarea>unrelated</textarea>
@@ -748,8 +882,155 @@ pub(crate) mod tests {
               document.title='rtools-selection-fixture-cleared-' + Math.round(ratio * 1000);
             }, 1800);
             </script>"#,
-        )
-        .unwrap();
+            |focus| {
+                // No clipboard owner, so this must come from the accessibility tree.
+                let start = Instant::now();
+                let selected = loop {
+                    let value = Capture::begin(focus.window, SelectionTarget::Panel)
+                        .and_then(|c| c.read(0, None));
+                    if value.is_some() || start.elapsed() > Duration::from_millis(850) {
+                        break value;
+                    }
+                    crate::platform::window::force_foreground(focus.window as _);
+                    std::thread::sleep(Duration::from_millis(40));
+                };
+                (selected, recent::tests::check_browser_drag(focus))
+            },
+        );
+        assert_eq!(recovery, Ok(()));
+        assert!(matches!(selected, Some(Selection::Live(s)) if s == "rtools 测试"));
+    }
+
+    #[test]
+    #[ignore = "opens a local image and focused compose box in an isolated Chrome profile"]
+    fn live_chromium_image_outside_composer() {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware() };
+        let result = with_chromium(
+            r#"<!doctype html><meta charset=utf-8>
+            <img width="180" height="120" alt="fixture picture"
+                 src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='120'%3E%3Crect width='180' height='120' fill='%23ff0000'/%3E%3C/svg%3E">
+            <p><textarea>unrelated draft</textarea></p>
+            <script>
+            document.addEventListener('copy', e => e.preventDefault());
+            window.onload = () => {
+                document.querySelector('textarea').focus();
+                document.querySelector('textarea').select();
+                document.title = 'rtools-selection-fixture';
+            };
+            </script>"#,
+            |focus| recent::tests::check_browser_image(focus, false),
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    #[ignore = "opens an animated local chat image in an isolated Chrome profile"]
+    fn live_chromium_gif_outside_composer() {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware() };
+        // An actual two-frame GIF, without any file name or animation hint.
+        let result = with_chromium(
+            r#"<!doctype html><meta charset=utf-8>
+            <img width="180" height="120" alt="fixture picture"
+                 src="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAAAA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAACAkQBACH5BAAKAAAALAAAAAABAAEAAAICTAEAOw==">
+            <p><textarea>unrelated draft</textarea></p>
+            <script>
+            window.onload = () => {
+                document.querySelector('textarea').select();
+                document.title = 'rtools-selection-fixture';
+            };
+            </script>"#,
+            |focus| recent::tests::check_browser_image(focus, true),
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    #[ignore = "selects an animated image with a static clipboard representation in Chrome"]
+    fn live_chromium_gif_with_bitmap_copy() {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware() };
+        let ok = with_chromium(
+            r#"<!doctype html><meta charset=utf-8>
+            <main tabindex=0>Before<img width="180" height="120" alt="fixture picture"
+                 src="data:image/gif;base64,R0lGODlhAQABAIAAAP8AAAAA/yH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAQABAAACAkQBACH5BAAKAAAALAAAAAABAAEAAAICTAEAOw==">After</main>
+            <script>
+            window.onload = () => {
+                document.querySelector('main').focus();
+                const range = document.createRange();
+                range.selectNode(document.querySelector('img'));
+                getSelection().removeAllRanges();
+                getSelection().addRange(range);
+                document.title = 'rtools-selection-fixture';
+            };
+            </script>"#,
+            |focus| {
+                let Some(capture) = Capture::begin(focus.window, SelectionTarget::Panel) else {
+                    return false;
+                };
+                let _com = crate::platform::shell::init_automation().unwrap();
+                let automation: IUIAutomation =
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                        .unwrap();
+                let (element, text) = capture.focused_selection(&automation).unwrap();
+                let copied =
+                    attachment::png(include_bytes!("../../assets/rtools.png").to_vec()).unwrap();
+                matches!(
+                    capture.with_picture(
+                        &automation,
+                        &element,
+                        text.as_deref().is_some_and(objects_only),
+                        None,
+                        Some(Selection::Attachment(copied))
+                    ),
+                    Some(Selection::Attachment(Attachment {
+                        content: Content::Gif(_),
+                        ..
+                    }))
+                )
+            },
+        );
+        assert!(ok, "the application's bitmap hid a playing image");
+    }
+
+    #[test]
+    #[ignore = "selects an embedded object in an isolated Chrome profile"]
+    fn live_chromium_image_in_document_selection() {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware() };
+        let ok = with_chromium(
+            r#"<!doctype html><meta charset=utf-8>
+            <main tabindex=0>Before<img width="160" height="120" alt="figure"
+                 src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='120'%3E%3Crect width='160' height='120' fill='green'/%3E%3C/svg%3E">After</main>
+            <script>
+            window.onload = () => {
+                document.querySelector('main').focus();
+                const range = document.createRange();
+                range.selectNode(document.querySelector('img'));
+                getSelection().removeAllRanges();
+                getSelection().addRange(range);
+                document.title='rtools-selection-fixture';
+            };
+            </script>"#,
+            |focus| {
+                let Some(mut capture) = Capture::begin(focus.window, SelectionTarget::Panel) else {
+                    return false;
+                };
+                capture.point = None;
+                matches!(capture.read(0, None), Some(Selection::Attachment(_)))
+            },
+        );
+        assert!(
+            ok,
+            "single selected image was lost when pointer left the image"
+        );
+    }
+
+    pub(super) fn with_chromium<T>(source: &str, check: impl FnOnce(Focus) -> T) -> T {
+        use std::process::Command;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowTextW, PostMessageW, WM_CLOSE,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let html = dir.path().join("message.html");
+        std::fs::write(&html, source).unwrap();
         let mut child = Command::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
             .arg(format!(
                 "--user-data-dir={}",
@@ -824,17 +1105,7 @@ pub(crate) mod tests {
         };
 
         crate::platform::window::force_foreground(focus.window as _);
-        // No clipboard owner, so this must come from the accessibility tree.
-        let start = Instant::now();
-        let selected = loop {
-            let value = Capture::begin(focus.window).and_then(|c| c.read(0, None));
-            if value.is_some() || start.elapsed() > Duration::from_millis(850) {
-                break value;
-            }
-            crate::platform::window::force_foreground(focus.window as _);
-            std::thread::sleep(Duration::from_millis(40));
-        };
-        let recovery = recent::tests::check_browser_drag(focus);
+        let result = check(focus);
         unsafe { PostMessageW(focus.window as _, WM_CLOSE, 0, 0) };
         let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
@@ -845,8 +1116,7 @@ pub(crate) mod tests {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        assert_eq!(recovery, Ok(()));
-        assert!(matches!(selected, Some(Selection::Live(s)) if s == "rtools 测试"));
+        result
     }
 
     #[test]
@@ -906,6 +1176,8 @@ pub(crate) mod tests {
         assert_eq!(captured_text(text.into()).as_deref(), Some(text));
         assert_eq!(captured_text("x".repeat(MAX_CHARS + 1)), None);
         assert_eq!(captured_text("  \n".into()), None);
+        assert_eq!(captured_text("\u{fffc}\n\u{fffc}".into()), None);
+        assert!(captured_text("before \u{fffc}".into()).is_some());
     }
 
     #[test]

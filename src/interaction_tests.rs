@@ -2,11 +2,24 @@
 use super::*;
 use egui::{Event, Key};
 
+mod attachments;
+mod window_position;
 mod windows_clipboard;
+
+pub(crate) use attachments::check_middle_picture;
 
 struct Launcher {
     ctx: egui::Context,
     app: App,
+}
+
+impl From<&str> for selection_ui::Preview {
+    fn from(text: &str) -> Self {
+        Self {
+            content: selection::Selection::Live(text.into()),
+            from_clipboard: true,
+        }
+    }
 }
 
 impl Launcher {
@@ -29,9 +42,10 @@ impl Launcher {
     fn frame(&mut self, events: Vec<Event>) {
         let commands = self.frame_commands(events);
         assert!(
-            !commands
-                .iter()
-                .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+            !commands.iter().any(|c| matches!(
+                c,
+                egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_)
+            )),
             "unexpected clipboard write: {commands:?}"
         );
     }
@@ -71,6 +85,17 @@ impl Launcher {
         self.raw_frame(raw, true);
     }
 
+    fn at(&mut self, seconds: f64, events: Vec<Event>) {
+        self.focus_frame(
+            true,
+            egui::RawInput {
+                time: Some(seconds),
+                events,
+                ..Default::default()
+            },
+        );
+    }
+
     fn wait_for_plugins(&mut self) {
         let start = Instant::now();
         while self.app.plugins.loading() {
@@ -83,7 +108,7 @@ impl Launcher {
 
     // Inject a delayed read without opening the user's clipboard. The test
     // launcher has no native window, so Open::new also rejects real reads.
-    fn pending_clipboard(&mut self) -> mpsc::Sender<Option<String>> {
+    fn pending_clipboard(&mut self) -> mpsc::Sender<Option<selection_ui::Preview>> {
         let (tx, rx) = mpsc::channel();
         self.app.panel.clipboard = Some(rx);
         self.app.items.clear();
@@ -91,6 +116,10 @@ impl Launcher {
     }
 
     fn wait_for_preview(&mut self) {
+        self.wait_for_preview_in(View::Selection);
+    }
+
+    fn wait_for_preview_in(&mut self, view: View) {
         let start = Instant::now();
         while self.app.panel.clipboard.is_some() {
             assert!(start.elapsed() < Duration::from_secs(3));
@@ -98,7 +127,7 @@ impl Launcher {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.frame(vec![]);
-        assert_eq!(self.app.view, View::Selection);
+        assert_eq!(self.app.view, view);
         assert!(self.app.plugin_task.is_none() && self.app.tr_rx.is_none());
     }
 
@@ -1842,6 +1871,72 @@ fn local_app_drops_reject_duplicates_and_cancel_discards_changes() {
     assert!(ui.app.settings.error.is_none());
     ui.press(Key::Escape);
     assert!(ui.app.store.app_files.is_empty() && ui.app.store.app_dirs.is_empty());
+}
+
+#[test]
+fn visible_idle_returns_to_the_configured_home_after_last_input() {
+    let mut ui = Launcher::new();
+    ui.app.store.home_mode = HomeMode::Aggregate;
+    ui.at(1., vec![Event::Text("find".into())]);
+    ui.at(2., keystroke(Key::Enter).into());
+    assert_eq!(ui.app.view, View::Files);
+    ui.at(31., vec![Event::Text("report".into())]);
+    ui.at(59., vec![Event::PointerMoved(pos2(300., 22.))]);
+    ui.at(88.99, vec![]);
+    ui.assert_input("report");
+    ui.at(89., vec![]);
+    assert_eq!(ui.app.view, View::Apps);
+    ui.assert_input("");
+    assert!(ui.app.last_height > INPUT_H);
+    assert!(matches!(ui.app.files, Files::Idle));
+    assert!(ui.app.resume_until.is_none());
+}
+
+#[test]
+fn visible_idle_empty_selection_and_ime_have_distinct_lifetimes() {
+    let mut ui = Launcher::new();
+    ui.app.show_selection(&ui.ctx, SelectionTarget::Panel, None);
+    ui.at(1., vec![]);
+    assert!(ui.app.panel.editing);
+    ui.at(31., vec![]);
+    assert_eq!(ui.app.view, View::Apps);
+    ui.at(
+        32.,
+        vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })],
+    );
+    ui.at(63., vec![]);
+    assert!(ui.app.composing);
+    ui.at(64., vec![Event::Ime(egui::ImeEvent::Commit("你".into()))]);
+    ui.at(93., vec![]);
+    assert_eq!(ui.app.query, "你");
+    ui.at(94., vec![]);
+    ui.assert_input("");
+}
+
+#[test]
+fn visible_idle_protects_settings_drafts_and_source_edits() {
+    let mut ui = Launcher::new();
+    ui.app.open_settings(&ui.ctx);
+    ui.app.settings.shortcuts.hold_ms = 850;
+    ui.at(40., vec![]);
+    assert_eq!(ui.app.view, View::Settings);
+    assert_eq!(ui.app.settings.shortcuts.hold_ms, 850);
+    ui.app.settings.shortcuts = ui.app.store.shortcuts.clone();
+    ui.at(70., vec![]);
+    assert_eq!(ui.app.view, View::Apps);
+
+    ui.app
+        .show_selection(&ui.ctx, SelectionTarget::Panel, Some("original".into()));
+    ui.app.panel.editing = true;
+    ui.at(101., vec![]);
+    assert_eq!(ui.app.panel.text, "original");
+    ui.app.panel.editing = false;
+    ui.at(131., vec![]);
+    assert_eq!(ui.app.view, View::Apps);
+    assert!(ui.app.panel.text.is_empty());
 }
 
 #[test]

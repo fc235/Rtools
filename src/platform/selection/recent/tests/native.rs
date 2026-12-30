@@ -100,8 +100,8 @@ fn with_messages(check: impl FnOnce(&IUIAutomation, &Capture, Point)) {
     // starts. Wait for the compose box before testing selection behavior.
     let start = Instant::now();
     let capture = loop {
-        if let Some(capture) = Capture::begin(hwnd)
-            && capture.0.control != 0
+        if let Some(capture) = Capture::begin(hwnd, SelectionTarget::Panel)
+            && capture.focus.control != 0
         {
             break capture;
         }
@@ -133,7 +133,7 @@ fn live_native_unfocused_selection() {
 #[ignore = "briefly places a native test window under the pointer"]
 fn live_native_focused_selection_without_copy() {
     with_messages(|automation, capture, (x, y)| {
-        let edit = capture.0.control;
+        let edit = capture.focus.control;
         unsafe {
             SendMessageW(edit as _, EM_SETSEL, 2, 7);
         }
@@ -156,7 +156,7 @@ fn live_native_text_only_drag() {
     with_messages(|automation, capture, (x, y)| {
         let select = |from: Point, to: Point| {
             let drag = Drag {
-                focus: capture.0,
+                focus: capture.focus,
                 from: (x + from.0, y + from.1),
                 to: (x + to.0, y + to.1),
                 at: Instant::now(),
@@ -166,7 +166,7 @@ fn live_native_text_only_drag() {
         assert_eq!(select((1, 30), (65, 30)), None);
         assert_eq!(select((1, 60), (65, 95)), None);
         assert_eq!(select((1, 60), (65, 110)), None);
-        assert!(selection_at(automation, capture.0, (x + 5, y + 60)).is_none());
+        assert!(selection_at(automation, capture.focus, (x + 5, y + 60)).is_none());
         assert_eq!(select((1, 60), (39, 60)).as_deref(), Some("abcd"));
         assert_eq!(select((30, 60), (10, 60)).as_deref(), Some("bc"));
         assert_eq!(select((10, 60), (40, 80)).as_deref(), Some("bcd\n中文"));
@@ -175,7 +175,7 @@ fn live_native_text_only_drag() {
         recent
             .0
             .send(Command::Remember(Drag {
-                focus: capture.0,
+                focus: capture.focus,
                 from: (x + 6, y + 240),
                 to: (x + 51, y + 260),
                 at: Instant::now(),
@@ -192,7 +192,7 @@ fn live_native_text_only_drag() {
 fn live_native_drag_keeps_unfocused_edit_selection() {
     with_messages(|automation, capture, (x, y)| {
         let drag = Drag {
-            focus: capture.0,
+            focus: capture.focus,
             from: (x + 40, y),
             to: (x + 80, y),
             at: Instant::now(),
@@ -208,11 +208,11 @@ fn live_native_drag_keeps_unfocused_edit_selection() {
 #[ignore = "briefly focuses a native test window"]
 fn live_native_drag_outside_composer_does_not_translate_a_selected_draft() {
     with_messages(|_, capture, (x, y)| {
-        let compose = capture.0.control;
+        let compose = capture.focus.control;
         unsafe { SendMessageW(compose as _, EM_SETSEL, 0, -1) };
         let recent = Recent::start();
         let drag = Drag {
-            focus: capture.0,
+            focus: capture.focus,
             from: (x + 40, y),
             to: (x + 80, y),
             at: Instant::now(),
@@ -241,7 +241,7 @@ fn live_native_drag_takes_precedence_over_an_unrelated_pointer() {
     with_messages(|_, capture, (x, y)| {
         let recent = Recent::start();
         let drag = Drag {
-            focus: capture.0,
+            focus: capture.focus,
             from: (x + 10, y + 60),
             to: (x + 40, y + 80),
             at: Instant::now(),
@@ -249,7 +249,7 @@ fn live_native_drag_takes_precedence_over_an_unrelated_pointer() {
         recent.0.send(Command::Remember(drag)).unwrap();
         let result = capture.read(0, Some(&recent));
         assert!(matches!(result, Some(Selection::Preview(text)) if text == "bcd\n中文"));
-        assert!(recent.take(capture.0).recv().unwrap().is_none());
+        assert!(recent.take(capture.focus).recv().unwrap().is_none());
     });
 }
 
@@ -261,7 +261,7 @@ fn live_native_slow_drag_does_not_read_the_previous_selection() {
         worker
             .0
             .send(Command::Remember(Drag {
-                focus: capture.0,
+                focus: capture.focus,
                 from: (x + 10, y + 60),
                 to: (x + 40, y + 80),
                 at: Instant::now(),
@@ -310,7 +310,7 @@ fn live_native_unfocused_message_item() {
         let rect = unsafe { row.CurrentBoundingRectangle() }.unwrap();
         let y = (rect.top + rect.bottom) / 2;
         let drag = Drag {
-            focus: capture.0,
+            focus: capture.focus,
             from: (rect.left + 12, y),
             to: (rect.left + 70, y),
             at: Instant::now(),
@@ -322,10 +322,10 @@ fn live_native_unfocused_message_item() {
             matches!(result, Some(Selection::Item(text)) if text == "sender\n正文 message\n10:24")
         );
         assert!(
-            matches!(selection_at(automation, capture.0, drag.from), Some(Selection::Item(text)) if text == "sender\n正文 message\n10:24")
+            matches!(selection_at(automation, capture.focus, drag.from), Some(Selection::Item(text)) if text == "sender\n正文 message\n10:24")
         );
         let other = (rect.left + 15, rect.top - 4);
-        assert!(selection_at(automation, capture.0, other).is_none());
+        assert!(selection_at(automation, capture.focus, other).is_none());
         let across = Drag { to: other, ..drag };
         assert!(
             candidate_at(automation, across)
@@ -333,7 +333,7 @@ fn live_native_unfocused_message_item() {
                 .is_none()
         );
         assert_eq!(
-            items::selected(automation, capture.0, list.clone(), drag.from).as_deref(),
+            items::selected(automation, capture.focus, list.clone(), drag.from).as_deref(),
             Some("sender\n正文 message\n10:24")
         );
         assert!(items::dragged(automation, drag, list.clone(), list.clone(), true).is_some());
@@ -347,7 +347,7 @@ fn live_native_unfocused_message_item() {
             )
             .is_none()
         );
-        assert!(items::selected(automation, capture.0, list.clone(), other).is_none());
+        assert!(items::selected(automation, capture.focus, list.clone(), other).is_none());
         assert!(matches!(selected_items(&list), Some(Selection::Item(_))));
         let hwnd = unsafe { list.CurrentNativeWindowHandle() }.unwrap().0;
         unsafe { SendMessageW(hwnd, LB_SETSEL, 1, 2) };
@@ -362,11 +362,11 @@ fn live_native_unfocused_message_item() {
         // Some views only expose the list for hit testing and don't select a
         // whole row when the user highlights a few words in a message.
         unsafe { SendMessageW(hwnd, LB_SETSEL, 0, -1) };
-        assert!(items::selected(automation, capture.0, list.clone(), drag.from).is_none());
+        assert!(items::selected(automation, capture.focus, list.clone(), drag.from).is_none());
         let found = items::dragged(automation, drag, list.clone(), list.clone(), true)
             .expect("both drag endpoints are in a single visible row");
         assert_eq!(
-            items::name(&found, capture.0, drag.from, drag.to).as_deref(),
+            items::name(&found, capture.focus, drag.from, drag.to).as_deref(),
             Some("sender\n正文 message\n10:24")
         );
         assert!(

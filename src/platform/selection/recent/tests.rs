@@ -4,7 +4,7 @@ mod native;
 
 fn point_selection(automation: &IUIAutomation, drag: Drag) -> Option<String> {
     match candidate_at(automation, drag)?.resolve(automation, drag)? {
-        Selection::Preview(text) => Some(text),
+        Recovery::Fallback(Selection::Preview(text)) => Some(text),
         _ => None,
     }
 }
@@ -134,16 +134,169 @@ fn live_native_copy() {
     let _com = crate::platform::shell::init_automation().unwrap();
     let automation: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
-    let capture = Capture::begin(window).expect("test window not active");
+    let capture = Capture::begin(window, SelectionTarget::Panel).expect("test window not active");
     let element = unsafe { automation.GetFocusedElement() }.unwrap();
-    assert_eq!(
-        capture
-            .copy_selection(window, &automation, &element, true)
-            .as_deref(),
-        Some("Hello")
-    );
+    assert!(matches!(
+        capture.copy_selection(window, &automation, &element, true),
+        Some(Selection::Live(text)) if text == "Hello"
+    ));
     stop.send(()).unwrap();
     fixture.join().unwrap();
+}
+
+pub(in crate::platform::selection) fn check_browser_image(
+    focus: Focus,
+    animated: bool,
+) -> Result<(), &'static str> {
+    use windows::Win32::UI::Accessibility::{UIA_ImageControlTypeId, UIA_NamePropertyId};
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+    let _com = crate::platform::shell::init_automation().ok_or("COM")?;
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|_| "automation")?;
+    let start = Instant::now();
+    let (focus, rect) = loop {
+        let found = unsafe {
+            let root = automation
+                .ElementFromHandle(HWND(focus.window as _))
+                .map_err(|_| "window")?;
+            let condition = automation
+                .CreatePropertyCondition(UIA_NamePropertyId, &"fixture picture".into())
+                .map_err(|_| "condition")?;
+            root.FindFirst(TreeScope_Descendants, &condition).ok()
+        };
+        if let Some(current) = Focus::current().filter(|f| f.window == focus.window)
+            && let Some(image) = found
+            && let Ok(rect) = unsafe { image.CurrentBoundingRectangle() }
+            && let Some(hit) = hit(&automation, current, (rect.left + 10, rect.top + 10))
+            && unsafe { hit.CurrentControlType() }.ok() == Some(UIA_ImageControlTypeId)
+            && unsafe {
+                automation
+                    .GetFocusedElement()
+                    .and_then(|e| e.CurrentControlType())
+            }
+            .ok()
+                == Some(UIA_EditControlTypeId)
+        {
+            // Chromium publishes the accessibility tree before the first
+            // composed frame. Wait for a red corner, then check the center
+            // independently in the attachment returned by Capture.
+            let painted = unsafe {
+                let dc = GetDC(std::ptr::null_mut());
+                let color = GetPixel(dc, rect.left + 10, rect.top + 10);
+                ReleaseDC(std::ptr::null_mut(), dc);
+                color == 0xff
+            };
+            if painted {
+                break (current, rect);
+            }
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            return Err("expected a visible image and focused editor");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let recent = Recent::start();
+    let drag = Drag {
+        focus,
+        from: (rect.left + 10, rect.top + 10),
+        to: (rect.right - 10, rect.bottom - 10),
+        at: Instant::now(),
+    };
+    if animated {
+        let mut capture =
+            Capture::begin(focus.window, SelectionTarget::Panel).ok_or("lost focus")?;
+        capture.point = Some(drag.from);
+        if !matches!(
+            capture.read(0, None),
+            Some(Selection::Attachment(Attachment {
+                content: Content::Gif(_),
+                ..
+            }))
+        ) {
+            return Err("direct middle press missed the playing image");
+        }
+        drop(capture);
+        recent
+            .0
+            .send(Command::Remember(drag))
+            .map_err(|_| "worker")?;
+        return crate::interaction_tests::check_middle_picture(focus.window, recent, true);
+    }
+    let mut capture =
+        Capture::begin(focus.window, SelectionTarget::Panel).ok_or("lost foreground")?;
+    // Simulate a middle press at a fixed point without moving the user's mouse.
+    capture.point = Some(drag.from);
+    if !matches!(capture.read(0, None), Some(Selection::Attachment(_))) {
+        return Err("direct image press returned a draft or an empty panel");
+    }
+    capture.point = None;
+    recent
+        .0
+        .send(Command::Remember(drag))
+        .map_err(|_| "worker")?;
+    let Some(Selection::Attachment(attachment)) = capture.read(0, Some(&recent)) else {
+        return Err("no image after dragging outside the composer");
+    };
+    let image = attachment.thumbnail.ok_or("missing preview")?;
+    if image.width() != (rect.right - rect.left) as u32
+        || image.height() != (rect.bottom - rect.top) as u32
+    {
+        return Err("wrong image bounds");
+    }
+    if image.get_pixel(image.width() / 2, image.height() / 2).0 != [255, 0, 0, 255] {
+        return Err("incorrect image pixels");
+    }
+    if !matches!(attachment.content, Content::VisibleImage(_)) {
+        return Err("display pixels labelled as original image");
+    }
+    drop(capture);
+    recent
+        .0
+        .send(Command::Remember(drag))
+        .map_err(|_| "worker")?;
+    crate::interaction_tests::check_middle_picture(focus.window, recent.clone(), false)?;
+    // A small overlapping window between the center and corners is not
+    // part of the requested picture. It must not leak into the preview.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let cover = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            windows_sys::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            rect.left + 40,
+            rect.top + 35,
+            15,
+            15,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if cover.is_null() {
+            return Err("could not create fixture overlay");
+        }
+        let mut covered =
+            Capture::begin(focus.window, SelectionTarget::Panel).ok_or("lost foreground")?;
+        covered.point = Some(drag.from);
+        let leaked = covered.read(0, None).is_some();
+        DestroyWindow(cover);
+        if leaked {
+            return Err("covered image should not return pixels or the selected draft");
+        }
+    }
+    let mut translate =
+        Capture::begin(focus.window, SelectionTarget::Translate).ok_or("lost foreground")?;
+    translate.point = Some(drag.from);
+    recent
+        .0
+        .send(Command::Remember(drag))
+        .map_err(|_| "worker")?;
+    if translate.read(0, Some(&recent)).is_some() {
+        return Err("translation shortcut recovered pixels or a draft");
+    }
+    Ok(())
 }
 
 // Return errors so the parent test can always close its own browser window.
@@ -216,7 +369,7 @@ pub(in crate::platform::selection) fn check_browser_drag(focus: Focus) -> Result
         crate::platform::window::force_foreground(focus.window as _);
         std::thread::sleep(Duration::from_millis(40));
     }
-    let capture = Capture::begin(focus.window).ok_or("lost foreground")?;
+    let capture = Capture::begin(focus.window, SelectionTarget::Panel).ok_or("lost foreground")?;
     if !matches!(capture.read(0,Some(&recent)),Some(Selection::Preview(text)) if text=="rtools 测试")
     {
         return Err("cached selection");

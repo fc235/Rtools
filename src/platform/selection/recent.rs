@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::{
 const LIFETIME: Duration = Duration::from_secs(3);
 #[cfg(test)]
 pub(super) mod tests;
-type Point = (i32, i32);
+pub(super) type Point = (i32, i32);
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -44,6 +44,7 @@ enum Command {
 pub(super) enum Recovery {
     OutsideEditor(Option<Selection>),
     Fallback(Selection),
+    Picture(Point),
 }
 
 struct Pending {
@@ -55,26 +56,37 @@ struct Pending {
 
 enum Candidate {
     Text(String),
+    Picture(IUIAutomationElement),
     // Only fetch names when the user actually requests a capture.
     Labels(IUIAutomationElement, IUIAutomationElement),
     Rows(IUIAutomationElement, IUIAutomationElement, bool),
 }
 
 impl Candidate {
-    fn resolve(self, automation: &IUIAutomation, drag: Drag) -> Option<Selection> {
-        match self {
+    fn resolve(self, automation: &IUIAutomation, drag: Drag) -> Option<Recovery> {
+        let selection = match self {
+            Self::Picture(original) => {
+                // Keep only an element reference while tracking. A scroll may
+                // have put an entirely different image under the drag.
+                let now = hit(automation, drag.focus, drag.from)?;
+                return unsafe { automation.CompareElements(&original, &now) }
+                    .ok()?
+                    .as_bool()
+                    .then_some(Recovery::Picture(drag.from));
+            }
             Self::Text(text) => Some(Selection::Preview(text)),
             Self::Labels(first, last) => labels::between(automation, drag, first, last),
             Self::Rows(first, last, same) => {
                 // A drag over one row must not collapse an existing
                 // multi-selection into that row alone.
                 if let Some(Selection::Preview(text)) = super::selected_items(&first) {
-                    return Some(Selection::Preview(text));
+                    return Some(Recovery::Fallback(Selection::Preview(text)));
                 }
                 let item = items::dragged(automation, drag, first, last, same)?;
                 items::name(&item, drag.focus, drag.from, drag.to).map(Selection::Item)
             }
-        }
+        };
+        selection.map(Recovery::Fallback)
     }
 }
 
@@ -126,10 +138,12 @@ impl Recent {
                             if !drag.valid(Instant::now(), Focus::current()) {
                                 return None;
                             }
-                            if pending.outside_editor {
-                                Some(Recovery::OutsideEditor(result))
-                            } else {
-                                result.map(Recovery::Fallback)
+                            match (pending.outside_editor, result) {
+                                (true, Some(Recovery::Fallback(s))) => {
+                                    Some(Recovery::OutsideEditor(Some(s)))
+                                }
+                                (true, None) => Some(Recovery::OutsideEditor(None)),
+                                (_, result) => result,
                             }
                         });
                         let _ = reply.send(text);
@@ -250,14 +264,7 @@ fn preview(automation: &IUIAutomation, drag: Drag) -> Option<Pending> {
     let kind = unsafe { focused.CurrentControlType() }.ok()?;
     // A compose box may keep its own selection while the user drags over
     // another view. Never treat that draft as the result of this gesture.
-    let outside_editor = kind == UIA_EditControlTypeId
-        && unsafe { focused.CurrentBoundingRectangle() }.is_ok_and(|r| {
-            r.right > r.left
-                && r.bottom > r.top
-                && [drag.from, drag.to].into_iter().all(|(x, y)| {
-                    !(r.left..r.right).contains(&x) || !(r.top..r.bottom).contains(&y)
-                })
-        });
+    let outside_editor = kind == UIA_EditControlTypeId && outside(&focused, [drag.from, drag.to]);
     let candidate = if outside_editor {
         candidate_at(automation, drag)
     } else {
@@ -269,7 +276,9 @@ fn preview(automation: &IUIAutomation, drag: Drag) -> Option<Pending> {
             accessible_selection(&focused),
         )?;
         match selected {
-            Some(text) if !text.is_empty() => Some(Candidate::Text(captured_text(text)?)),
+            Some(text) if !text.trim().is_empty() && !objects_only(&text) => {
+                Some(Candidate::Text(captured_text(text)?))
+            }
             _ => candidate_at(automation, drag),
         }
     };
@@ -281,7 +290,11 @@ fn preview(automation: &IUIAutomation, drag: Drag) -> Option<Pending> {
     })
 }
 
-fn hit(automation: &IUIAutomation, focus: Focus, (x, y): Point) -> Option<IUIAutomationElement> {
+pub(super) fn hit(
+    automation: &IUIAutomation,
+    focus: Focus,
+    (x, y): Point,
+) -> Option<IUIAutomationElement> {
     unsafe {
         let hwnd = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x, y });
         if GetAncestor(hwnd, GA_ROOT) as isize != focus.window {
@@ -309,7 +322,7 @@ pub(super) fn selection_at(
 
 // Only join endpoints belonging to the same text provider in the foreground
 // window. A provider may expose text ranges even when selection is disabled.
-fn provider_for(
+pub(super) fn provider_for(
     automation: &IUIAutomation,
     focus: Focus,
     mut element: IUIAutomationElement,
@@ -475,6 +488,9 @@ fn candidate_at(automation: &IUIAutomation, drag: Drag) -> Option<Candidate> {
     let same = unsafe { automation.CompareElements(&first, &last) }
         .ok()?
         .as_bool();
+    if same && unsafe { first.CurrentControlType() }.ok()? == UIA_ImageControlTypeId {
+        return Some(Candidate::Picture(first));
+    }
     if same && let Some(text) = edit_text(&first, drag.focus) {
         return captured_text(text).map(Candidate::Text);
     }

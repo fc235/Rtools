@@ -21,6 +21,9 @@ pub enum Action {
     Plugins,
     CompletePlugin(String),
     PreviewClipboard(String),
+    CopyImage,
+    CopyPaths,
+    CopyNames,
     RunPlugin {
         id: String,
         keyword: String,
@@ -101,6 +104,59 @@ impl Item {
 }
 
 const MAX_APPS: usize = 6;
+
+pub fn attachment_items(content: &crate::platform::selection::Content, filter: &str) -> Vec<Item> {
+    use crate::platform::selection::{Content, GifSource};
+    let filter = filter.trim().to_lowercase();
+    let mut items = Vec::new();
+    let mut add = |title: &str, keyword: &str, subtitle: &str, action| {
+        if title.to_lowercase().contains(&filter) || keyword.contains(&filter) {
+            let mut item = Item::new(Kind::Command, title, subtitle, action);
+            item.glyph = Some(glyph::COPY);
+            items.push(item);
+        }
+    };
+    match content {
+        Content::Image(_) => add(
+            "复制图片",
+            "copy image",
+            "按原始尺寸复制到剪贴板",
+            Action::CopyImage,
+        ),
+        Content::VisibleImage(_) => add(
+            "复制图片",
+            "copy image",
+            "按屏幕显示尺寸复制。需要原图时，请在原应用中复制图片",
+            Action::CopyImage,
+        ),
+        Content::Gif(gif) => add(
+            "复制 GIF 动图",
+            "copy gif image 图片",
+            if matches!(gif.source, GifSource::Display) {
+                "按屏幕显示尺寸复制截取的动画片段"
+            } else {
+                "复制完整 GIF 文件，保留原始尺寸和帧间隔"
+            },
+            Action::CopyImage,
+        ),
+        Content::Files(_) => {}
+    }
+    if content.paths().is_some() {
+        add(
+            "复制路径",
+            "copy path",
+            "复制完整路径，多项按行分隔",
+            Action::CopyPaths,
+        );
+        add(
+            "复制文件名",
+            "copy name",
+            "保留扩展名，多项按行分隔",
+            Action::CopyNames,
+        );
+    }
+    items
+}
 
 /// Only explicit commands and arithmetic override ordinary application search.
 /// File search is a separate view: its query never goes through this parser.
