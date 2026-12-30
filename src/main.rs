@@ -433,7 +433,7 @@ impl App {
         self.plugin_task = None;
         self.scroll_to_selected = true;
         self.files = if self.view == View::Files {
-            Files::for_query(&self.query, self.file_options)
+            Files::for_query(&self.query, self.file_options.clone())
         } else {
             self.file_options = Default::default();
             Files::Idle
@@ -1367,10 +1367,8 @@ impl App {
         } else if self.view == View::Apps && self.panel.attachment.is_some() {
             self.attachment_source(ui, ctx);
         }
-        if self.view == View::Files && file_ui::toolbar(ui, &p, &mut self.file_options) {
-            self.on_query_changed();
-            input.request_focus();
-            ctx.request_repaint();
+        if self.view == View::Files {
+            self.file_toolbar(ui);
         }
         if self.view == View::Apps
             && self.query.trim().is_empty()
@@ -1505,6 +1503,9 @@ impl App {
         } else if self.view == View::Files {
             match &self.files {
                 Files::Failed(reason) => reason,
+                Files::Ready(_) if self.file_options.directory.is_some() => {
+                    "该范围内没有匹配项，请检查目录是否已被 Everything 索引或调整搜索条件"
+                }
                 Files::Ready(_) => "没有找到文件或文件夹，试试更短的关键词",
                 _ => "正在搜索本地文件…",
             }

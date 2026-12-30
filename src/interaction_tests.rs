@@ -1803,6 +1803,7 @@ fn file_controls_invalidate_old_hits_and_keep_the_query_focused() {
     ui.app.files = Files::Loading {
         rx,
         rank_by: Some("example".into()),
+        directory: None,
     };
     for (x, sort, desc) in [
         (570., Sort::Size, true),
@@ -1823,6 +1824,90 @@ fn file_controls_invalidate_old_hits_and_keep_the_query_focused() {
     ui.press(Key::Escape);
     assert_eq!(ui.app.file_options, Default::default());
     assert_eq!(ui.app.last_height, INPUT_H);
+}
+
+#[test]
+fn find_accepts_a_directory_drop_and_can_clear_the_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("项目 文件");
+    std::fs::create_dir(&dir).unwrap();
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.focus_frame(true, Default::default());
+    ui.app.on_focus_lost(&ui.ctx, true);
+    assert!(ui.app.visible, "keep the file view open during a drag");
+    ui.focus_frame(false, dropped(std::slice::from_ref(&dir)));
+    ui.assert_input("");
+    assert!(ui.app.files.pending(), "browse the selected directory");
+    assert!(ui.app.store.app_dirs.is_empty());
+    assert!(
+        !ui.app
+            .file_options
+            .directory
+            .as_ref()
+            .unwrap()
+            .include_subdirs
+    );
+    assert!(
+        rendered_text(&mut ui)
+            .iter()
+            .any(|(s, _)| s == dir.to_str().unwrap())
+    );
+    ui.click_label("清除范围");
+    assert!(matches!(ui.app.files, Files::Idle));
+    ui.assert_input("");
+}
+
+#[test]
+fn find_scope_changes_discard_old_hits_and_keep_the_query_and_filters() {
+    let mut ui = Launcher::new();
+    ui.type_text("find");
+    ui.press(Key::Enter);
+    ui.type_text("report");
+    ui.click_label("文档");
+    ui.click_label("名称");
+    ui.app.files = Files::Ready(vec![everything::Hit {
+        name: "report.pdf".into(),
+        ..Default::default()
+    }]);
+    ui.app.refresh();
+    let dir = tempfile::tempdir().unwrap();
+    ui.focus_frame(true, dropped(&[dir.path().to_owned()]));
+    assert!(ui.app.items.is_empty());
+    let (tx, rx) = mpsc::channel();
+    ui.app.files = Files::Loading {
+        rx,
+        rank_by: None,
+        directory: ui.app.file_options.directory.clone(),
+    };
+    ui.click_label("包含子目录");
+    assert!(tx.send(Ok(vec![])).is_err());
+    ui.assert_input("report");
+    let Files::Waiting { options, .. } = &ui.app.files else {
+        panic!("toggling subdirectories should start a new query");
+    };
+    assert!(options.directory.as_ref().unwrap().include_subdirs);
+    assert_eq!(options.category, files::Category::Document);
+    assert_eq!(options.sort, everything::Sort::Name);
+    let options = options.clone();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    ui.focus_frame(true, dropped(&[file.path().to_owned()]));
+    assert_eq!(ui.app.file_options, options, "invalid drop changed scope");
+    ui.click_label("包含子目录");
+    assert!(
+        !ui.app
+            .file_options
+            .directory
+            .as_ref()
+            .unwrap()
+            .include_subdirs
+    );
+    ui.click_label("清除范围");
+    ui.assert_input("report");
+    assert!(ui.app.file_options.directory.is_none());
+    assert!(ui.app.files.pending());
+    assert_eq!(ui.app.file_options.category, files::Category::Document);
 }
 
 #[test]
@@ -1945,6 +2030,9 @@ fn blur_then_hotkey_restores_file_search_without_retyping() {
     ui.type_text("find");
     ui.press(Key::Enter);
     ui.type_text("my report");
+    let dir = tempfile::tempdir().unwrap();
+    ui.focus_frame(true, dropped(&[dir.path().to_owned()]));
+    ui.click_label("包含子目录");
     ui.click(123., 86.);
     ui.click(631., 86.);
     ui.app.files = Files::Ready(
@@ -1972,6 +2060,9 @@ fn blur_then_hotkey_restores_file_search_without_retyping() {
     assert_eq!(ui.app.file_options.category, files::Category::Document);
     assert_eq!(ui.app.file_options.sort, everything::Sort::Created);
     assert!(ui.app.file_options.descending);
+    let scope = ui.app.file_options.directory.as_ref().unwrap();
+    assert_eq!(scope.path(), dir.path().to_str().unwrap());
+    assert!(scope.include_subdirs);
     ui.app
         .sender
         .send(Signal::Hotkey(key.id(), ui.app.hwnd))
@@ -1982,6 +2073,7 @@ fn blur_then_hotkey_restores_file_search_without_retyping() {
     ui.focus_frame(true, Default::default());
     ui.assert_input("");
     assert_eq!(ui.app.view, View::Apps);
+    assert!(ui.app.file_options.directory.is_none());
     assert!(ui.app.items.is_empty());
 }
 
@@ -2404,6 +2496,7 @@ fn empty_file_mode_and_hiding_do_not_leak_into_next_app_search() {
     ui.app.files = Files::Loading {
         rx,
         rank_by: Some("quit".into()),
+        directory: None,
     };
     ui.app.hide(&ui.ctx);
     assert!(!ui.app.visible);

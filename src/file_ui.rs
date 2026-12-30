@@ -1,14 +1,97 @@
-//! One compact, always visible toolbar in file mode (no popup clipped by the window).
+//! File filters and the directory scope for the current search session.
 use crate::{
-    divider,
-    files::{Category, Options},
-    platform::everything::Sort,
+    App, divider,
+    files::{Category, Directory, Options},
+    platform::{everything::Sort, shell},
+    settings, text_galley,
     theme::Palette,
 };
 use eframe::egui::{self, Align2, FontId, Rect, Sense, pos2, vec2};
+use std::path::Path;
 
-pub fn toolbar(ui: &mut egui::Ui, p: &Palette, options: &mut Options) -> bool {
-    let previous = *options;
+impl App {
+    pub(super) fn set_search_directory(&mut self, path: &Path) {
+        let Some(mut directory) = Directory::new(path) else {
+            self.notify("请选择一个有效的本地文件夹");
+            return;
+        };
+        if let Some(previous) = &self.file_options.directory {
+            directory.include_subdirs = previous.include_subdirs;
+        }
+        self.file_options.directory = Some(directory);
+        self.notice = None;
+        self.on_query_changed();
+    }
+
+    pub(super) fn file_toolbar(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let mut changed = filters(ui, &p, &mut self.file_options);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
+        let row = row.shrink2(vec2(18., 0.)).translate(vec2(0., -3.));
+        let choose = Rect::from_center_size(row.left_center() + vec2(42., 0.), vec2(84., 28.));
+        if settings::button(ui, choose, "选择目录", p.chip, p.accent).clicked() {
+            let current = self.file_options.directory.as_ref().map(Directory::path);
+            match shell::pick_directory(self.hwnd, current) {
+                Ok(Some(path)) => self.set_search_directory(&path),
+                Ok(None) => {}
+                Err(_) => self.notify("无法打开目录选择器，可直接拖入文件夹"),
+            }
+            // Reset blur and idle timers after the modal dialog returns.
+            self.show(ui.ctx());
+        }
+
+        let left = choose.right_center() + vec2(12., 0.);
+        if let Some(dir) = &mut self.file_options.directory {
+            let clear = settings::right(row, 0., 70.).shrink2(vec2(0., 3.));
+            let recursive = settings::right(row, 82., 100.);
+            let path = text_galley(
+                ui.painter(),
+                dir.path(),
+                FontId::proportional(13.),
+                p.text,
+                (recursive.left() - left.x - 10.).max(0.),
+            );
+            let rect = Align2::LEFT_CENTER.anchor_size(left, path.size());
+            ui.painter().galley(rect.min, path, p.text);
+            ui.interact(
+                rect,
+                ui.make_persistent_id("search_directory"),
+                Sense::hover(),
+            )
+            .on_hover_text(dir.path());
+            changed |= ui
+                .place(
+                    recursive,
+                    egui::Checkbox::new(
+                        &mut dir.include_subdirs,
+                        egui::RichText::new("包含子目录").size(13.).color(p.subtext),
+                    ),
+                )
+                .changed();
+            if tab(ui, &p, clear, "清除范围", false, "").clicked() {
+                self.file_options.directory = None;
+                changed = true;
+            }
+        } else {
+            ui.painter().text(
+                left,
+                Align2::LEFT_CENTER,
+                "全部位置  ·  可拖入文件夹限定搜索范围",
+                FontId::proportional(13.),
+                p.faint,
+            );
+        }
+        if changed {
+            self.notice = None;
+            self.on_query_changed();
+            ui.ctx().memory_mut(|m| m.request_focus(crate::input_id()));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn filters(ui: &mut egui::Ui, p: &Palette, options: &mut Options) -> bool {
+    let previous = (options.category, options.sort, options.descending);
     divider(ui, p);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
     let mut x = row.left() + 18.;
@@ -62,7 +145,7 @@ pub fn toolbar(ui: &mut egui::Ui, p: &Palette, options: &mut Options) -> bool {
         }
         x += width;
     }
-    *options != previous
+    (options.category, options.sort, options.descending) != previous
 }
 
 fn tab(

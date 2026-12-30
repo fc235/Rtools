@@ -31,6 +31,54 @@ fn apartment(model: i32) -> Option<Apartment> {
     (hr >= 0).then(|| Apartment(std::marker::PhantomData))
 }
 
+/// Modal folder selection on the launcher's COM-initialized UI thread.
+pub fn pick_directory(
+    owner: isize,
+    current: Option<&str>,
+) -> windows::core::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_CANCELLED, HWND},
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree},
+            UI::Shell::{
+                FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS,
+                FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+                SIGDN_FILESYSPATH,
+            },
+        },
+        core::{PCWSTR, w},
+    };
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetTitle(w!("选择搜索目录"))?;
+        if let Some(path) = current
+            && let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(path).as_ptr()), None)
+        {
+            let _ = dialog.SetFolder(&item);
+        }
+        if let Err(e) = dialog.Show(Some(HWND(owner as _))) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let selected = OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(Some(selected.into()))
+    }
+}
+
 /// Opens a file, folder, URL, shortcut or `shell:AppsFolder\...` target with its default handler.
 pub fn open(target: &str) -> Result<(), String> {
     execute(target, SW_SHOWNORMAL)

@@ -1,6 +1,7 @@
 //! A query owns its reply channel. Editing the query drops the previous hits and receiver.
 use crate::platform::everything::{self, Hit, Sort};
 use std::{
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -43,20 +44,76 @@ impl Category {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Directory {
+    path: String,
+    pub include_subdirs: bool,
+}
+
+impl Directory {
+    pub fn new(path: &Path) -> Option<Self> {
+        let path = std::path::absolute(crate::search::local_path(path.to_str()?)?).ok()?;
+        if !path.is_dir() {
+            return None;
+        }
+        Some(Self {
+            path: path.into_os_string().into_string().ok()?,
+            include_subdirs: false,
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn filter(&self) -> String {
+        if self.include_subdirs {
+            // The final separator excludes siblings such as "Reports-old".
+            format!(r#""{}\""#, self.path.trim_end_matches('\\'))
+        } else {
+            format!(r#"parent:"{}""#, self.path)
+        }
+    }
+
+    // A malformed Everything expression can close a group early. Don't expose
+    // results outside the selected directory even if the server returns them.
+    fn retain_hits(&self, hits: &mut Vec<Hit>) {
+        let root = self.path.trim_end_matches('\\').to_lowercase();
+        hits.retain(|hit| {
+            let parent = hit.path.trim_end_matches('\\').to_lowercase();
+            parent == root
+                || (self.include_subdirs
+                    && parent
+                        .strip_prefix(&root)
+                        .is_some_and(|s| s.starts_with('\\')))
+        });
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Options {
     pub category: Category,
     pub sort: Sort,
     pub descending: bool,
+    pub directory: Option<Directory>,
 }
 
 impl Options {
-    fn query(self, text: &str) -> String {
+    fn query(&self, text: &str) -> String {
+        let mut filter = self.category.filter().to_owned();
+        if let Some(dir) = &self.directory {
+            if !filter.is_empty() {
+                filter.push(' ');
+            }
+            filter.push_str(&dir.filter());
+        }
         // Group the entire expression, so both sides of a user's OR stay filtered.
-        match (self.category.filter(), text) {
-            ("", _) => text.into(),
-            (filter, "") => filter.into(),
-            (filter, _) => format!("{filter} <{text}>"),
+        if filter.is_empty() {
+            text.into()
+        } else if text.is_empty() {
+            filter
+        } else {
+            format!("{filter} <{text}>")
         }
     }
 
@@ -70,7 +127,7 @@ impl Options {
     }
 
     fn search(
-        self,
+        &self,
         client: &everything::Client,
         text: &str,
         max: usize,
@@ -97,6 +154,7 @@ pub enum Files {
     Loading {
         rx: mpsc::Receiver<everything::Reply>,
         rank_by: Option<String>,
+        directory: Option<Directory>,
     },
     Ready(Vec<Hit>),
     Failed(&'static str),
@@ -106,7 +164,7 @@ impl Files {
     /// In the file view all nonempty input belongs to Everything, even a command or formula.
     pub fn for_query(query: &str, options: Options) -> Self {
         match query.trim() {
-            "" if options.category == Category::All => Self::Idle,
+            "" if options.category == Category::All && options.directory.is_none() => Self::Idle,
             text => Self::Waiting {
                 due: Instant::now() + Duration::from_millis(90),
                 text: text.into(),
@@ -139,13 +197,25 @@ impl Files {
             let max = if relevance { MAX_FILES * 4 } else { MAX_FILES };
             let rx = options.search(client, text, max);
             let rank_by = (relevance && !text.is_empty()).then(|| std::mem::take(text));
-            *self = Self::Loading { rx, rank_by };
+            *self = Self::Loading {
+                rx,
+                rank_by,
+                directory: options.directory.take(),
+            };
         }
-        let Self::Loading { rx, rank_by } = self else {
+        let Self::Loading {
+            rx,
+            rank_by,
+            directory,
+        } = self
+        else {
             return false;
         };
         *self = match rx.try_recv() {
             Ok(Ok(mut hits)) => {
+                if let Some(directory) = directory {
+                    directory.retain_hits(&mut hits);
+                }
                 if let Some(text) = rank_by {
                     rank(&mut hits, text);
                 }
@@ -261,6 +331,7 @@ mod tests {
         state = Files::Loading {
             rx,
             rank_by: Some("second".into()),
+            directory: None,
         };
         assert!(state.pending());
         state = Files::for_query("third", Options::default());
@@ -298,7 +369,7 @@ mod tests {
         opts.category = Category::Exe;
         assert_eq!(opts.query("cat | dog"), "file: ext:exe <cat | dog>");
         assert_eq!(opts.query(""), "file: ext:exe");
-        assert!(Files::for_query("", opts).pending());
+        assert!(Files::for_query("", opts.clone()).pending());
         opts.category = Category::Folder;
         assert_eq!(opts.query("ext:rs"), "folder: <ext:rs>");
         for (cat, ext) in [
@@ -320,6 +391,107 @@ mod tests {
                     .any(|s| s == ext)
             );
         }
+    }
+
+    #[test]
+    fn directory_scope_groups_the_query_and_excludes_sibling_paths() {
+        let mut opts = Options {
+            directory: Some(Directory {
+                path: r"D:\项目 A".into(),
+                include_subdirs: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(opts.query(""), r#"parent:"D:\项目 A""#);
+        assert_eq!(opts.query("a | b"), r#"parent:"D:\项目 A" <a | b>"#);
+        let hits = [
+            r"d:\项目 a",
+            r"D:\项目 A\子\目录",
+            r"D:\项目 AB",
+            r"E:\项目 A",
+        ]
+        .map(|path| Hit {
+            path: path.into(),
+            ..file("demo.txt")
+        });
+        let mut direct = hits.to_vec();
+        let dir = opts.directory.as_mut().unwrap();
+        dir.retain_hits(&mut direct);
+        assert_eq!(direct.len(), 1);
+        dir.include_subdirs = true;
+        let mut nested = hits.to_vec();
+        dir.retain_hits(&mut nested);
+        assert_eq!(nested.len(), 2);
+        opts.category = Category::Folder;
+        assert_eq!(opts.query("a | b"), r#"folder: "D:\项目 A\" <a | b>"#);
+    }
+
+    #[test]
+    fn directory_scope_accepts_drive_roots_but_rejects_invalid_paths() {
+        let mut root = std::env::current_dir().unwrap();
+        while root.pop() {}
+        let mut dir = Directory::new(&root).unwrap();
+        assert_eq!(dir.filter(), format!(r#"parent:"{}""#, root.display()));
+        dir.include_subdirs = true;
+        assert_eq!(dir.filter(), format!(r#""{}""#, root.display()));
+        for path in ["", ".", r"C:relative", r"C:\*", r"\\server\share"] {
+            assert!(Directory::new(Path::new(path)).is_none());
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(Directory::new(file.path()).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a running Everything index"]
+    fn live_everything_directory_scope_applies_before_sort_and_limit() {
+        let tmp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = tmp.path().join("项目 A");
+        let child = root.join("子目录").join("第二层");
+        let sibling = tmp.path().join("项目 AB");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        for (dir, name) in [
+            (&sibling, "a.txt"),
+            (&child, "b.txt"),
+            (&root, "c.txt"),
+            (&root, "d.png"),
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let client = everything::Client::spawn();
+        let mut opts = Options {
+            directory: Directory::new(tmp.path()),
+            sort: Sort::Name,
+            ..Default::default()
+        };
+        opts.directory.as_mut().unwrap().include_subdirs = true;
+        let search = |options: &Options, text, max| {
+            options
+                .search(&client, text, max)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.name)
+                .collect::<Vec<_>>()
+        };
+        // Wait for the index to include all fixtures, including the sibling.
+        let start = Instant::now();
+        while search(&opts, "ext:txt;png", 16).len() < 4 {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "fixture not indexed"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        opts.directory = Some(Directory::new(&root).unwrap());
+        let query = "a.txt | b.txt | c.txt | d.png";
+        assert_eq!(search(&opts, query, 1), ["c.txt"]);
+        assert_eq!(search(&opts, "", 16), ["c.txt", "d.png", "子目录"]);
+        opts.directory.as_mut().unwrap().include_subdirs = true;
+        assert_eq!(search(&opts, query, 1), ["b.txt"]);
+        opts.category = Category::Document;
+        assert_eq!(search(&opts, query, 16), ["b.txt", "c.txt"]);
     }
 
     #[test]
