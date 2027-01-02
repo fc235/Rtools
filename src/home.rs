@@ -1,7 +1,7 @@
 //! Optional icon grid for the empty launcher. Search results keep their own selection.
 use super::{
-    Action, App, AppRecord, Icons, Item, Kind, Palette, divider, egui, glyph, settings,
-    text_galley, theme,
+    Action, App, AppRecord, Icons, Item, Kind, LaunchMode, Palette, divider, egui, glyph, search,
+    settings, text_galley, theme,
 };
 use egui::{Align2, Color32, FontId, Rect, Sense, pos2, vec2};
 
@@ -13,7 +13,83 @@ enum Edit {
     Forget(String),
 }
 
+/// Shared by application results and both groups on the full home screen.
+pub(super) fn app_menu(
+    ui: &mut egui::Ui,
+    target: &str,
+    store: &crate::store::Store,
+) -> Option<LaunchMode> {
+    let path = search::local_path(target);
+    ui.set_min_width(152.);
+    ui.spacing_mut().interact_size.y = 26.;
+    let reveal = ui
+        .add_enabled(path.is_some(), egui::Button::new("打开原始位置"))
+        .on_disabled_hover_text("此应用没有可定位的本地文件")
+        .clicked();
+    let saved = store.app_data_dir(target);
+    let choose = ui.input(|i| i.modifiers.shift);
+    let data = ui
+        .button(if choose {
+            "指定数据目录…"
+        } else {
+            "打开数据目录"
+        })
+        .on_hover_ui(|ui| {
+            if let Some(dir) = saved {
+                ui.label(dir.display().to_string());
+            }
+            ui.label("按住 Shift 点击可指定并记住数据目录");
+        })
+        .clicked();
+    let reset = saved.is_some() && ui.button("恢复自动定位数据目录").clicked();
+    let admin = ui
+        .add_enabled(
+            path.is_some_and(search::app_file),
+            egui::Button::new("以管理员身份运行"),
+        )
+        .on_disabled_hover_text("仅支持本地程序、脚本及其快捷方式")
+        .clicked();
+    let mode = if reveal {
+        LaunchMode::RevealOriginal
+    } else if data {
+        LaunchMode::DataDirectory { choose }
+    } else if reset {
+        LaunchMode::ResetDataDirectory
+    } else if admin {
+        LaunchMode::RunAsAdmin
+    } else {
+        return None;
+    };
+    ui.close();
+    Some(mode)
+}
+
 impl App {
+    pub(super) fn choose_data_directory(
+        &mut self,
+        ctx: &egui::Context,
+        target: &str,
+        title: &str,
+    ) -> bool {
+        let current = self.store.app_data_dir(target).and_then(|p| p.to_str());
+        let title = format!("为「{title}」指定数据目录");
+        let selected = crate::shell::pick_directory(self.hwnd, &title, current);
+        self.show(ctx);
+        let path = match selected {
+            Ok(Some(path)) if path.to_str().and_then(search::local_path).is_some() => path,
+            Ok(None) => return false,
+            _ => {
+                self.notify("请选择有效的本地数据目录");
+                return false;
+            }
+        };
+        if let Err(e) = self.store.save_app_data_dir(target, Some(path)) {
+            self.notify(e);
+            return false;
+        }
+        true
+    }
+
     pub(super) fn aggregate_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette;
         divider(ui, &p);
@@ -91,9 +167,13 @@ impl App {
                             .shrink(2.);
                             let response = tile(ui, rect, record, &mut self.icons, &p);
                             if response.clicked() {
-                                launch = Some(record.clone());
+                                launch = Some((record.clone(), LaunchMode::Open));
                             }
                             response.context_menu(|ui| {
+                                if let Some(mode) = app_menu(ui, &record.target, &self.store) {
+                                    launch = Some((record.clone(), mode));
+                                }
+                                ui.separator();
                                 if ui
                                     .button(if fixed {
                                         "取消固定"
@@ -128,11 +208,11 @@ impl App {
             ctx.request_repaint();
         }
         self.draw_search_footer(ui);
-        if let Some(record) = launch {
+        if let Some((record, mode)) = launch {
             self.run(
                 ctx,
                 Item::new(Kind::App, record.name, "", Action::Launch(record.target)),
-                false,
+                mode,
             );
         }
     }

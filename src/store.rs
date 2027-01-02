@@ -61,6 +61,9 @@ pub struct Store {
     pub app_dirs: Vec<PathBuf>,
     /// Individually added applications, never their parent directories.
     pub app_files: Vec<PathBuf>,
+    /// Keep shortcuts with different profiles independent, even for the same exe.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub app_data_dirs: HashMap<String, PathBuf>,
     pub enabled_plugins: crate::plugins::Approvals,
     pub home_mode: HomeMode,
     pub show_tray_icon: bool,
@@ -75,6 +78,7 @@ impl Default for Store {
             shortcuts: Shortcuts::default(),
             app_dirs: Vec::new(),
             app_files: Vec::new(),
+            app_data_dirs: HashMap::new(),
             enabled_plugins: Default::default(),
             home_mode: HomeMode::default(),
             show_tray_icon: true,
@@ -117,6 +121,25 @@ impl Store {
         let file = path().ok_or("无法打开设置目录，请检查 APPDATA 权限")?;
         self.write_to(&file)
             .map_err(|_| "无法写入设置，请检查文件权限".to_owned())
+    }
+
+    pub fn app_data_dir(&self, target: &str) -> Option<&Path> {
+        self.app_data_dirs
+            .get(&target.to_lowercase())
+            .map(PathBuf::as_path)
+    }
+
+    pub fn save_app_data_dir(&mut self, target: &str, path: Option<PathBuf>) -> Result<(), String> {
+        let mut next = self.clone();
+        let key = target.to_lowercase();
+        if let Some(path) = path {
+            next.app_data_dirs.insert(key, path);
+        } else {
+            next.app_data_dirs.remove(&key);
+        }
+        next.save()?;
+        *self = next;
+        Ok(())
     }
 
     pub fn record_launch(&mut self, record: AppRecord) {

@@ -68,6 +68,23 @@ enum View {
     Settings,
 }
 
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    Open,
+    Reveal,
+    RevealOriginal,
+    DataDirectory { choose: bool },
+    ResetDataDirectory,
+    RunAsAdmin,
+    Delete,
+}
+
+impl LaunchMode {
+    fn from_ctrl(ctrl: bool) -> Self {
+        if ctrl { Self::Reveal } else { Self::Open }
+    }
+}
+
 enum TrState {
     Loading,
     Done(Translation),
@@ -540,6 +557,8 @@ impl App {
     }
 
     fn conceal(&mut self, ctx: &egui::Context) {
+        egui::Popup::close_all(ctx);
+        egui::DragAndDrop::clear_payload(ctx);
         self.panel.clipboard = None;
         self.deferred_input.clear();
         self.composing = false;
@@ -610,29 +629,76 @@ impl App {
         self.set_query(ctx, View::Apps, q);
     }
 
-    fn run(&mut self, ctx: &egui::Context, item: Item, reveal: bool) {
+    fn shell_task(
+        &self,
+        ctx: &egui::Context,
+        task: impl FnOnce() -> Result<Option<AppRecord>, String> + Send + 'static,
+    ) {
+        let tx = self.sender.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _com = shell::init_com();
+            let _ = tx.send(Signal::Opened(task()));
+            repaint.request_repaint();
+        });
+    }
+
+    fn run(&mut self, ctx: &egui::Context, item: Item, mode: LaunchMode) {
         match item.action {
             Action::Launch(target) | Action::OpenUrl(target) => {
-                let show_location =
-                    reveal && !target.starts_with("shell:") && item.kind != Kind::Web;
-                let record = item.kind == Kind::App && !show_location;
-                let tx = self.sender.clone();
-                let repaint = ctx.clone();
-                std::thread::spawn(move || {
-                    let _com = shell::init_com();
-                    let result = if show_location {
-                        shell::reveal(&target)
-                    } else {
-                        shell::open(&target)
-                    };
-                    let _ = tx.send(Signal::Opened(result.map(|()| {
-                        record.then_some(AppRecord {
-                            name: item.title,
-                            target,
-                        })
-                    })));
-                    repaint.request_repaint();
-                });
+                match mode {
+                    LaunchMode::Delete => {
+                        if self.view == View::Files
+                            && matches!(item.kind, Kind::File | Kind::Folder)
+                        {
+                            self.delete_file_result(ctx, &target, item.kind == Kind::Folder);
+                        }
+                        return;
+                    }
+                    LaunchMode::ResetDataDirectory => {
+                        match self.store.save_app_data_dir(&target, None) {
+                            Ok(()) => self.notify("已恢复自动定位数据目录"),
+                            Err(e) => self.notify(e),
+                        }
+                        return;
+                    }
+                    LaunchMode::DataDirectory { choose } => {
+                        if choose && !self.choose_data_directory(ctx, &target, &item.title) {
+                            return;
+                        }
+                        let saved = self.store.app_data_dir(&target).map(PathBuf::from);
+                        self.shell_task(ctx, move || {
+                            shell::open_data_directory(&target, saved.as_deref()).map(|()| None)
+                        });
+                        // A failed lookup should leave the same result ready for Shift+click.
+                        self.hide_on_blur(ctx);
+                        return;
+                    }
+                    LaunchMode::Reveal
+                        if item.kind != Kind::Web && !target.starts_with("shell:") =>
+                    {
+                        self.shell_task(ctx, move || shell::reveal(&target).map(|()| None));
+                    }
+                    LaunchMode::RevealOriginal => {
+                        self.shell_task(ctx, move || {
+                            shell::reveal_original(&target).map(|()| None)
+                        });
+                    }
+                    LaunchMode::RunAsAdmin | LaunchMode::Open | LaunchMode::Reveal => {
+                        self.shell_task(ctx, move || {
+                            let launched = if matches!(mode, LaunchMode::RunAsAdmin) {
+                                shell::run_as_admin(&target)?
+                            } else {
+                                shell::open(&target)?;
+                                true
+                            };
+                            Ok((launched && item.kind == Kind::App).then_some(AppRecord {
+                                name: item.title,
+                                target,
+                            }))
+                        });
+                    }
+                }
                 if self.view == View::Files {
                     self.hide_on_blur(ctx);
                 } else {
@@ -1168,8 +1234,10 @@ impl App {
         let composing = self.view == View::Selection
             && (self.composing
                 || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))));
+        let shortcuts_blocked =
+            egui::Popup::is_any_open(ctx) || egui::DragAndDrop::has_any_payload(ctx);
         let (esc, enter, ctrl_enter, up, down, tab) = ctx.input_mut(|i| {
-            if composing {
+            if composing || shortcuts_blocked {
                 return (false, false, false, false, false, false);
             }
             // A held shortcut must not advance from completion to preview to execution.
@@ -1223,7 +1291,8 @@ impl App {
         // Handle a physical key before TextEdit sees the paired Text(" ") and
         // resets the selection. Pasting, IME candidate picking and Shift+Space
         // remain ordinary text input, as does editing in the middle of a name.
-        if !self.composing
+        if !shortcuts_blocked
+            && !self.composing
             && ctx.input(|i| {
                 i.focused
                     && i.events.iter().any(plain_space)
@@ -1235,16 +1304,17 @@ impl App {
                 .and_then(|s| s.cursor.char_range())
                 .is_some_and(|r| r.is_empty() && r.primary.index.0 == self.query.chars().count())
         {
-            self.run(ctx, self.items[self.selected].clone(), false);
+            self.run(ctx, self.items[self.selected].clone(), LaunchMode::Open);
             return;
         }
         let mut chosen = None;
         for (i, key) in DIGITS.into_iter().enumerate() {
-            if !editing
+            if !shortcuts_blocked
+                && !editing
                 && !composing
                 && ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::ALT, key))
             {
-                chosen = Some((i, false));
+                chosen = Some((i, LaunchMode::Open));
             }
         }
 
@@ -1345,6 +1415,8 @@ impl App {
             self.focus_input = false;
         }
         if input.changed() {
+            egui::Popup::close_all(ctx);
+            egui::DragAndDrop::clear_payload(ctx);
             self.notice = None;
             if matches!(self.view, View::Result(_)) {
                 self.view = View::Apps;
@@ -1401,7 +1473,7 @@ impl App {
             self.on_query_changed();
             ctx.request_repaint();
         } else if !editing && (enter || ctrl_enter) {
-            chosen = Some((self.selected, ctrl_enter));
+            chosen = Some((self.selected, LaunchMode::from_ctrl(ctrl_enter)));
         }
         divider(ui, &p);
         if !self.items.is_empty() {
@@ -1420,12 +1492,40 @@ impl App {
                     for (i, item) in self.items.iter().enumerate() {
                         let selected = i == self.selected;
                         let resp = draw_row(ui, &p, item, i, selected, &mut self.icons);
-                        if resp.hovered() && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO)
+                        if resp.secondary_clicked()
+                            || (resp.hovered()
+                                && ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO))
                         {
                             hovered = Some(i);
                         }
                         if resp.clicked() {
-                            chosen = Some((i, ui.input(|inp| inp.modifiers.command)));
+                            chosen = Some((
+                                i,
+                                LaunchMode::from_ctrl(ui.input(|inp| inp.modifiers.command)),
+                            ));
+                        }
+                        if matches!(item.kind, Kind::App | Kind::File | Kind::Folder)
+                            && let Action::Launch(target) = &item.action
+                        {
+                            if item.kind == Kind::Folder
+                                && resp.drag_started_by(egui::PointerButton::Primary)
+                            {
+                                resp.dnd_set_drag_payload(file_ui::FolderDrag(target.clone()));
+                                ctx.request_repaint();
+                            }
+                            // A new index batch can reorder the rows while the menu is open.
+                            egui::Popup::context_menu(&resp)
+                                .id(resp.id.with(target))
+                                .show(|ui| {
+                                    let mode = if item.kind == Kind::App {
+                                        home::app_menu(ui, target, &self.store)
+                                    } else {
+                                        file_ui::file_menu(ui, target, item.kind)
+                                    };
+                                    if let Some(mode) = mode {
+                                        chosen = Some((i, mode));
+                                    }
+                                });
                         }
                         if selected && scroll_to {
                             resp.scroll_to_me(None);
@@ -1442,11 +1542,11 @@ impl App {
 
         self.draw_search_footer(ui);
 
-        if let Some((i, reveal)) = chosen
+        if let Some((i, mode)) = chosen
             && let Some(item) = self.items.get(i).cloned()
         {
             self.selected = i;
-            self.run(ctx, item, reveal);
+            self.run(ctx, item, mode);
         }
     }
 
@@ -2007,8 +2107,17 @@ fn draw_row(
     selected: bool,
     icons: &mut Icons,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let sense = if item.kind == Kind::Folder {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), sense);
+    let resp = if resp.dragged_by(egui::PointerButton::Primary) {
+        resp.on_hover_and_drag_cursor(egui::CursorIcon::Grabbing)
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.title));
     let resp = if matches!(item.kind, Kind::File | Kind::Folder) {
         resp.on_hover_text(&item.subtitle)

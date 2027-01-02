@@ -185,6 +185,14 @@ impl Files {
         }
     }
 
+    /// Everything may still return the old path immediately after a successful delete.
+    pub fn remove_deleted(&mut self, target: &str) {
+        if let Self::Ready(hits) = self {
+            let removed = target.to_lowercase();
+            hits.retain(|hit| !Path::new(&hit.full_path().to_lowercase()).starts_with(&removed));
+        }
+    }
+
     /// Returns true once, when a reply or an error is available.
     pub fn poll(&mut self, client: &everything::Client, ctx: &eframe::egui::Context) -> bool {
         if let Self::Waiting { due, text, options } = self {
@@ -319,6 +327,31 @@ mod tests {
             path: "C:".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn deleting_a_folder_removes_only_its_tree_from_visible_hits() {
+        let mut state = Files::Ready(vec![
+            Hit {
+                is_folder: true,
+                ..file("Demo")
+            },
+            Hit {
+                path: r"c:\demo\sub".into(),
+                ..file("nested.txt")
+            },
+            Hit {
+                path: r"C:\Demo-old".into(),
+                ..file("keep.txt")
+            },
+            file("Demo.txt"),
+        ]);
+        state.remove_deleted(r"C:\Demo");
+        assert_eq!(state.hits().len(), 2);
+        assert_eq!(state.hits()[0].name, "keep.txt");
+        state.remove_deleted(r"C:\Demo.txt");
+        assert_eq!(state.hits().len(), 1);
+        assert_eq!(state.hits()[0].name, "keep.txt");
     }
 
     #[test]

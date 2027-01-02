@@ -1,5 +1,10 @@
 //! Shell helpers: COM init, opening targets, revealing files in Explorer.
 
+mod app;
+mod delete;
+pub use app::{open_data_directory, reveal_original, run_as_admin};
+pub use delete::{can_delete, delete};
+
 use super::wide;
 use std::path::Path;
 use windows_sys::Win32::System::Com::{
@@ -34,6 +39,7 @@ fn apartment(model: i32) -> Option<Apartment> {
 /// Modal folder selection on the launcher's COM-initialized UI thread.
 pub fn pick_directory(
     owner: isize,
+    title: &str,
     current: Option<&str>,
 ) -> windows::core::Result<Option<std::path::PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
@@ -47,7 +53,7 @@ pub fn pick_directory(
                 SIGDN_FILESYSPATH,
             },
         },
-        core::{PCWSTR, w},
+        core::PCWSTR,
     };
     unsafe {
         let dialog: IFileOpenDialog =
@@ -59,7 +65,7 @@ pub fn pick_directory(
                 | FOS_NOCHANGEDIR
                 | FOS_DONTADDTORECENT,
         )?;
-        dialog.SetTitle(w!("选择搜索目录"))?;
+        dialog.SetTitle(PCWSTR(wide(title).as_ptr()))?;
         if let Some(path) = current
             && let Ok(item) =
                 SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(path).as_ptr()), None)

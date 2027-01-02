@@ -3,6 +3,7 @@ use super::*;
 use egui::{Event, Key};
 
 mod attachments;
+mod file_menu;
 mod window_position;
 mod windows_clipboard;
 
@@ -2091,7 +2092,7 @@ fn opening_a_file_from_find_keeps_the_search_session_for_resume() {
     ui.app.refresh();
     ui.press(Key::Enter);
     let item = ui.app.items[0].clone();
-    ui.app.run(&ui.ctx, item, false);
+    ui.app.run(&ui.ctx, item, LaunchMode::Open);
     assert!(!ui.app.visible);
     assert!(ui.app.resume_until.is_some());
     assert_eq!(ui.app.view, View::Files);
@@ -2594,6 +2595,128 @@ fn aggregate_grid_has_eight_columns_and_two_recent_rows_beside_pins() {
 }
 
 #[test]
+fn app_menu_on_search_results_pins_and_recents_only_dismisses_itself_on_escape() {
+    let mut ui = Launcher::new();
+    ui.app.store.home_mode = HomeMode::Aggregate;
+    ui.app.store.pinned_apps.push(AppRecord {
+        name: "Pinned".into(),
+        target: r"C:\Apps\Pinned.lnk".into(),
+    });
+    ui.app.store.recent_apps.push(AppRecord {
+        name: "Recent".into(),
+        target: r"C:\Apps\Recent.exe".into(),
+    });
+    ui.app.index = Some(Index::new(vec![search::Entry::new(
+        "Editor".into(),
+        r"C:\Apps\Editor.lnk".into(),
+    )]));
+    for (name, extra) in [
+        ("Pinned", Some("取消固定")),
+        ("Recent", Some("移除最近记录")),
+        ("Editor", None),
+    ] {
+        if name == "Editor" {
+            ui.type_text("edit");
+        }
+        let (_, pos) = rendered_text(&mut ui)
+            .into_iter()
+            .find(|(s, _)| s == name)
+            .unwrap();
+        ui.click_button(pos, egui::PointerButton::Secondary);
+        let labels = rendered_text(&mut ui);
+        for label in ["打开原始位置", "打开数据目录", "以管理员身份运行"]
+            .into_iter()
+            .chain(extra)
+        {
+            assert!(labels.iter().any(|(s, _)| s == label), "{name}: {labels:?}");
+        }
+        assert!(egui::Popup::is_any_open(&ui.ctx));
+        ui.press(Key::Escape);
+        assert!(!egui::Popup::is_any_open(&ui.ctx));
+        ui.assert_input(if name == "Editor" { "edit" } else { "" });
+    }
+}
+
+#[test]
+fn app_menu_disables_local_actions_for_store_ids_and_skips_commands() {
+    let mut ui = Launcher::new();
+    ui.app.index = Some(Index::new(vec![search::Entry::new(
+        "StoreApp".into(),
+        r"shell:AppsFolder\Example!App".into(),
+    )]));
+    ui.type_text("store");
+    for action in ["打开原始位置", "以管理员身份运行"] {
+        ui.click_button(pos2(100., 98.), egui::PointerButton::Secondary);
+        assert!(
+            rendered_text(&mut ui)
+                .iter()
+                .any(|(s, _)| s == "打开数据目录")
+        );
+        ui.click_label(action);
+        ui.assert_input("store");
+        assert!(ui.app.signals.try_recv().is_err());
+    }
+    ui.press(Key::Escape);
+    ui.type_text("find");
+    assert_eq!(ui.app.items[0].kind, Kind::Command);
+    ui.click_button(pos2(100., 98.), egui::PointerButton::Secondary);
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+}
+
+#[test]
+fn app_menu_clicks_reach_the_requested_action_and_fail_without_recording_a_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let broken = root.path().join("broken.lnk");
+    std::fs::write(&broken, b"broken").unwrap();
+    for (name, label, message) in [
+        ("Broken", "打开原始位置", "无法读取快捷方式"),
+        (
+            "RtoolsNoProfileFixture.exe",
+            "打开数据目录",
+            "未找到数据目录",
+        ),
+        ("Missing.exe", "以管理员身份运行", "程序可能已经移动或删除"),
+    ] {
+        let mut ui = Launcher::new();
+        ui.app.store.home_mode = HomeMode::Aggregate;
+        if name == "Broken" {
+            ui.app.store.recent_apps.push(AppRecord {
+                name: name.into(),
+                target: broken.to_str().unwrap().into(),
+            });
+        } else {
+            ui.app.index = Some(Index::new(vec![
+                search::Entry::local(&broken).unwrap(),
+                search::Entry::local(&root.path().join(name)).unwrap(),
+            ]));
+            ui.type_text(name.trim_end_matches(".exe"));
+        }
+        let launch_counts = ui.app.store.usage.clone();
+        let recents = ui.app.store.recent_apps.clone();
+        let (_, pos) = rendered_text(&mut ui)
+            .into_iter()
+            .find(|(s, _)| s == name)
+            .unwrap();
+        ui.click_button(pos, egui::PointerButton::Secondary);
+        ui.click_label(label);
+        assert!(!ui.app.visible && !egui::Popup::is_any_open(&ui.ctx));
+        let signal = ui.app.signals.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Signal::Opened(Err(reason)) = signal else {
+            panic!("expected a launch error for {name}");
+        };
+        assert!(reason.contains(message), "{reason}");
+        ui.app.sender.send(Signal::Opened(Err(reason))).unwrap();
+        ui.app.handle_signals(&ui.ctx);
+        assert!(ui.app.visible && ui.app.notice.is_some());
+        if label == "打开数据目录" {
+            assert_eq!(ui.app.query, name.trim_end_matches(".exe"));
+        }
+        assert_eq!(ui.app.store.usage, launch_counts);
+        assert_eq!(ui.app.store.recent_apps, recents);
+    }
+}
+
+#[test]
 fn aggregate_save_and_context_menu_in_isolated_profile() {
     use std::env;
     const PROFILE: &str = "RTOOLS_TEST_HOME_PROFILE";
@@ -2649,6 +2772,22 @@ fn aggregate_save_and_context_menu_in_isolated_profile() {
         store::Store::load().recent_apps,
         std::slice::from_ref(&record)
     );
+    let custom = PathBuf::from(env::var_os(PROFILE).unwrap()).join("应用数据");
+    std::fs::create_dir(&custom).unwrap();
+    ui.app
+        .store
+        .save_app_data_dir(&record.target, Some(custom.clone()))
+        .unwrap();
+    let saved = store::Store::load();
+    assert_eq!(saved.app_data_dir("EXAMPLE.LNK"), Some(custom.as_path()));
+    assert_eq!(saved.app_data_dir("another.lnk"), None);
+    let pos = point(&mut ui, "Example");
+    ui.click_button(pos, egui::PointerButton::Secondary);
+    click(&mut ui, "恢复自动定位数据目录");
+    let saved = store::Store::load();
+    assert!(saved.app_data_dir(&record.target).is_none());
+    assert!(custom.is_dir());
+    assert_eq!(saved.usage[&record.target], 1);
     for (label, pinned) in [
         ("固定到首页", true),
         ("取消固定", false),
